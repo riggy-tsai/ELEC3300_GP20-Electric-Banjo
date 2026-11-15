@@ -18,49 +18,32 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "fatfs.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "lcd.h"
 #include <math.h>
+#include "i2s.h"
+#include "fatfs.h"
+#include "recording.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
-
 /* USER CODE BEGIN PTD */
-#define AUDIO_BUFFER_SIZE   512      // 256 stereo frames (Left + Right)
-#define SAMPLE_RATE         48000U   // 48 kHz
-#define AMPLITUDE           8000     // Max 32767 for 16-bit signed
-#define LUT_SIZE            256U     // Must be a power of 2
-
-/* Timing Configuration (in stereo audio frames) */
-#define NOTE_DURATION_FRAMES  23040U // 480 ms at 48 kHz
-#define GAP_DURATION_FRAMES   960U   // 20 ms silence gap at 48 kHz
-#define TOTAL_STEP_FRAMES     (NOTE_DURATION_FRAMES + GAP_DURATION_FRAMES) // 24000 frames (500 ms)
-
-/* Pre-calculated 16.16 Fixed-Point Phase Increments for 48 kHz:
- * Formula: (Freq_Hz * LUT_SIZE * 65536) / 48000 */
-const uint32_t scale_phase_inc[] = {
-    91626U,  // C4 (261.63 Hz)
-    102843U, // D4 (293.66 Hz)
-    115440U, // E4 (329.63 Hz)
-    122304U, // F4 (349.23 Hz)
-    137282U, // G4 (392.00 Hz)
-    154093U  // A4 (440.00 Hz)
-};
-#define NUM_NOTES (sizeof(scale_phase_inc) / sizeof(scale_phase_inc[0]))
 
 /* State Variables */
-int16_t  sine_lut[LUT_SIZE];
-int16_t  audio_buffer[AUDIO_BUFFER_SIZE];
-uint8_t  current_note_idx = 0;
-uint32_t frame_counter    = 0;
-uint32_t phase_acc        = 0; // 16.16 fixed-point phase accumulator
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+extern int16_t sine_lut[LUT_SIZE];
+extern int16_t audio_buffer[AUDIO_BUFFER_SIZE];
+extern uint8_t current_note_idx;
+extern uint32_t frame_counter;
+extern uint32_t phase_acc;
+extern volatile uint32_t active_phase_inc;
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -74,6 +57,8 @@ ADC_HandleTypeDef hadc1;
 I2S_HandleTypeDef hi2s2;
 DMA_HandleTypeDef hdma_spi2_tx;
 
+SPI_HandleTypeDef hspi1;
+
 TIM_HandleTypeDef htim1;
 
 SRAM_HandleTypeDef hsram1;
@@ -84,44 +69,8 @@ static void noTone();
 int map(int value,int curr_min,int curr_max, int new_min,int new_max) {
 	return (int) (value-curr_min) *  (new_max - new_min) /  (curr_max - curr_min )  + new_min;
 }
-// Call ONCE in main() before starting I2S DMA
-void Init_Sine_LUT(void) {
-    for (uint16_t i = 0; i < LUT_SIZE; i++) {
-        sine_lut[i] = (int16_t)(AMPLITUDE * sinf((2.0f * 3.14159265f * (float)i) / (float)LUT_SIZE));
-    }
-}
 
-// Runs inside DMA ISR using pure integer operations (takes < 30 microseconds!)
-void Fill_Audio_Buffer(int16_t *buf, uint16_t num_elements) {
-    uint32_t phase_inc = scale_phase_inc[current_note_idx];
 
-    for (uint16_t i = 0; i < num_elements; i += 2) {
-        int16_t sample = 0;
-
-        if (frame_counter < NOTE_DURATION_FRAMES) {
-            // Top 8 bits of 16.16 fixed-point phase_acc give LUT index (0..255)
-            uint8_t lut_idx = (uint8_t)((phase_acc >> 16) & (LUT_SIZE - 1));
-            sample = sine_lut[lut_idx];
-            phase_acc += phase_inc;
-        } else {
-            sample = 0;
-            phase_acc = 0;
-        }
-
-        buf[i]     = sample; // Left Channel
-        buf[i + 1] = sample; // Right Channel
-
-        frame_counter++;
-        if (frame_counter >= TOTAL_STEP_FRAMES) {
-            frame_counter = 0;
-            current_note_idx++;
-            if (current_note_idx >= NUM_NOTES) {
-                current_note_idx = 0;
-            }
-            phase_inc = scale_phase_inc[current_note_idx];
-        }
-    }
-}
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -132,6 +81,7 @@ static void MX_FSMC_Init(void);
 static void MX_TIM1_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_I2S2_Init(void);
+static void MX_SPI1_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -140,7 +90,6 @@ static void MX_I2S2_Init(void);
 /* USER CODE BEGIN 0 */
 static void Tone(uint32_t Frequency, uint32_t Duration)
 {
-	int timer = 0;
 //	if (HAL_GetTick() - timer )
 
     TIM1->ARR = (1000000UL / Frequency) - 1; // Set The PWM Frequency
@@ -148,25 +97,13 @@ static void Tone(uint32_t Frequency, uint32_t Duration)
 //    HAL_Delay(Duration);
 }
 
-void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {
-    if (hi2s->Instance == SPI2) {
-        // Refill the first half while DMA is busy transmitting the second half
-        Fill_Audio_Buffer(&audio_buffer[0], AUDIO_BUFFER_SIZE / 2);
-    }
-}
-
-// 2. Fired when DMA finishes sending the SECOND half of audio_buffer
-void HAL_I2S_TxCpltCallback(I2S_HandleTypeDef *hi2s) {
-    if (hi2s->Instance == SPI2) {
-        // Refill the second half while DMA wraps around to the first half
-        Fill_Audio_Buffer(&audio_buffer[AUDIO_BUFFER_SIZE / 2], AUDIO_BUFFER_SIZE / 2);
-    }
-}
 
 static void noTone()
 {
     TIM1->CCR1 = 0; // Set Duty Cycle 0%
 }
+
+
 /* USER CODE END 0 */
 
 /**
@@ -203,31 +140,71 @@ int main(void)
   MX_TIM1_Init();
   MX_ADC1_Init();
   MX_I2S2_Init();
+  MX_SPI1_Init();
+  MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
   LCD_INIT();
   char buf1[64];
   char buf2[32];// Create a buffer to hold the text
   char buf3[32];
   char buf4[32];
+  char buf6[32];
   int timer1 = 0;
   int prev_state1 = 0;
   int timer2 = 0;
   int prev_state2 = 0;
   int timer3 = 0;
   int prev_state3 = 0;
-  uint32_t OctaveFour[13] = {100,150, 262, 294, 330, 349, 392, 440, 493, 600,700,800,900}; // Ocatve_4 Frequencies (C4->B4)
+  int recording = 0;
+  char buf7[32];
+  char buf8[32];
+  int prev_freq = 0;
+  int freq = 0;
+  int play_record_timer = 0;
+  int record_playing = 0;
+  int counter_for_playing_recording = 0;
+  int current_playing = 0;
+  int prev_recording_freq = 0;
+  uint32_t OctaveFour[13] = {100,247, 262, 294, 330, 349, 392, 440, 493, 600,700,800,900}; // Ocatve_4 Frequencies (C4->B4)
   uint8_t NoteIndex = 0; // 170-900
   char buf5[32];
+  uint32_t record_timer =0;
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
   HAL_ADCEx_Calibration_Start(&hadc1);
   // 1. Build the sine wave lookup table once
-    Init_Sine_LUT();
+	Init_Sine_LUT();
 
-    // 2. Pre-fill the entire buffer before starting DMA
-    Fill_Audio_Buffer(audio_buffer, AUDIO_BUFFER_SIZE);
+	// 2. Pre-fill the entire buffer before starting DMA
+	Fill_Audio_Buffer(audio_buffer, AUDIO_BUFFER_SIZE);
 
-    // 3. Start non-blocking circular DMA transmission
-    HAL_I2S_Transmit_DMA(&hi2s2, (uint16_t *)audio_buffer, AUDIO_BUFFER_SIZE);
+	// 3. Start non-blocking circular DMA transmission
+	HAL_I2S_Transmit_DMA(&hi2s2, (uint16_t *)audio_buffer, AUDIO_BUFFER_SIZE);
+
+	FATFS myFATFS;
+	FIL myFILE;
+	UINT numberofbytes;
+	FRESULT res;
+    DIR dir;
+	char* FileName;
+	recording_t recorded_array[MAX_RECORDING_SIZE];
+	HAL_Delay(500); // Give SD card 500ms to power up
+	res = f_mount(&myFATFS, USERPath, 1);
+	if (res == FR_OK)
+		{
+		LCD_DrawString(10,110,"SD installed and read to use");
+		}
+		else {
+		  LCD_DrawString(10,110,"No SD installed");
+	}
+
+	//loading from memory
+	int len = read_from_file_recording("fun.txt",&myFILE,recorded_array);
+	if (len >0 ) {
+		char buf12[32];
+		sprintf(buf12,"No.of notes:%04d",len);
+		LCD_DrawString(10,180,buf12);
+	}
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -241,9 +218,9 @@ int main(void)
 	  sprintf(buf5,"ADC1 Value: %04d", adc_value);     // Format the string (use %f if value is a float)
 	  LCD_DrawString(10,90,buf5);
 
-	  uint8_t top = HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_4); // A4
-	  uint8_t middle = HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_5); // A5
-	  uint8_t bottom = HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_6); // A6
+//	  uint8_t top = HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_4); // A4
+//	  uint8_t middle = HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_5); // A5
+//	  uint8_t bottom = HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_6); // A6
 
 	  uint8_t c_four = !HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_8); // 262
 	  uint8_t d_four = !HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_12); // 294
@@ -253,35 +230,170 @@ int main(void)
 	  uint8_t a_four = !HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_7); // 440
 	  uint8_t b_four = !HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_11); // 493
 	  uint8_t master_button = !HAL_GPIO_ReadPin(GPIOD,GPIO_PIN_2); // master
+	  uint8_t playing_recording = HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_13); // polling
 
-	  if (master_button && !prev_state1 && HAL_GetTick() - timer1 > 50) {
+	  // checking if recording started
+	  uint8_t reading_to_record = HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_0); // master
+	  if (reading_to_record && !prev_state2 && HAL_GetTick() - timer2 > 1000) {
+		  timer2 = HAL_GetTick() ;
+		  prev_state2 = 1;
+		  recording = (recording)? 0:1;
+		  record_timer = HAL_GetTick();
+		  if (!recording) {
+			  recording_append(9999999,HAL_GetTick()-record_timer);
+			  write_to_file_recording("fun.txt",&myFILE);
+			  LCD_DrawString(10,160,"Write to file Completed");
+		  }
+	  } else {
+		  prev_state2 = 0;
+	  }
+	  if (recording) {
+		  LCD_DrawString(10,120,"Start Recording");
+	  }
+	  else {
+		  LCD_DrawString(10,120,"Not Recording");
+	  }
+
+	  if (playing_recording && !prev_state1 && HAL_GetTick() - timer1 > 1000) {
+		  //playing recording
 		  timer1 = HAL_GetTick() ;
 		  prev_state1 = 1;
+		int len = read_from_file_recording("fun.txt",&myFILE,recorded_array);
+		if (len >0 ) {
+			char buf12[32];
+			sprintf(buf12,"No.of notes:%04d",len);
+			LCD_DrawString(10,180,buf12);
+		}
+
+		  counter_for_playing_recording = 0;
+		  record_playing = 1;
+		  play_record_timer = HAL_GetTick();
+		  LCD_DrawString(10,200,"Being PLaying back");
+	  }
+	  else {
+		  prev_state1= 0;
+	  }
+
+
+	  if (record_playing) {
+		  LCD_DrawString(10,220,"Back In Time");
+		  char buf12[64];
+		  char buf13[64];
+
+//
+//		  if (abs(HAL_GetTick() - play_record_timer) >= recorded_array[counter_for_playing_recording].timestamp) {
+//			  if (recorded_array[counter_for_playing_recording].freq !=  prev_recording_freq) {
+//				  Tone(recorded_array[counter_for_playing_recording].freq, 10);
+//				  current_playing=1;
+//				  prev_recording_freq = recorded_array[counter_for_playing_recording].freq;
+//				  counter_for_playing_recording ++;
+//				  sprintf(buf12,"New PLaying freq:%04d",recorded_array[counter_for_playing_recording].freq);
+//				  LCD_DrawString(10,250,buf12);
+//				  sprintf(buf12,"Played noted:%04d",counter_for_playing_recording);
+//				  LCD_DrawString(10,270,buf12);
+//			  } else if (current_playing) {
+//				  Tone(recorded_array[counter_for_playing_recording].freq, 10);
+//			  }
+//		  }
+//		  else if (current_playing) {
+//			  Tone(recorded_array[counter_for_playing_recording].freq, 10);
+//		  }
+
+		  if (record_playing && counter_for_playing_recording < len) {
+		      uint32_t elapsed = HAL_GetTick() - play_record_timer;
+		      recording_t current_note = recorded_array[counter_for_playing_recording];
+
+		      if (elapsed >= current_note.timestamp) {
+
+		          if (current_note.freq == 9999999) {
+		              record_playing = 0;
+		              Tone(0, 10);
+		              LCD_DrawString(10, 290, "Ended");
+		          }
+		          else {
+		              Tone(current_note.freq, 10);
+
+		              char buf12[32];
+		              sprintf(buf12, "New Playing freq:%04d", (int)current_note.freq);
+		              LCD_DrawString(10, 250, buf12);
+		              sprintf(buf12, "Played note:%04d", (int)counter_for_playing_recording);
+		              LCD_DrawString(10, 270, buf12);
+		              counter_for_playing_recording++;
+		          }
+		      }
+		      else {
+	              Tone(recorded_array[counter_for_playing_recording-1].freq, 10);
+
+		      }
+		  }
+
+	  }
+
+
+
+
+	  if (master_button) {
+//		  timer1 = HAL_GetTick() ;
+//		  prev_state1 = 1;
+
 		  if (c_four) {
-			  Tone(OctaveFour[2]+adc_value, 10);
-			  LCD_DrawString(10,90,"C_4 Pressed");
+			  freq = OctaveFour[2];
+//			  Tone(OctaveFour[2]+adc_value, 10);
+			  LCD_DrawString(10,100,"C_4 Pressed");
+//			  Set_I2S_Frequency("C4");
 		  }
 		  else if (d_four) {
-			  Tone(OctaveFour[3]+adc_value, 10);
-			  LCD_DrawString(10,90,"D4 Pressed");
+			  freq = OctaveFour[3];
+//			  Tone(OctaveFour[3]+adc_value, 10);
+			  LCD_DrawString(10,100,"D4 Pressed");
+			  Set_I2S_Frequency(read_and_write("C4")+adc_value);
 
 		  } else if (e_four) {
-			  Tone(OctaveFour[4]+adc_value, 10);
-			  LCD_DrawString(10,90,"E4 Pressed");
+			  freq = OctaveFour[4];
+//			  Tone(OctaveFour[4]+adc_value, 10);
+			  LCD_DrawString(10,100,"E4 Pressed");
+			  Set_I2S_Frequency(read_and_write("E4")+adc_value);
 		  } else if (f_four) {
-			  Tone(OctaveFour[5]+adc_value, 10);
-			  LCD_DrawString(10,90,"F4 Pressed");
+			  freq = OctaveFour[5];
+//			  Tone(OctaveFour[5]+adc_value, 10);
+			  LCD_DrawString(10,100,"F4 Pressed");
+			  Set_I2S_Frequency(read_and_write("C4")+adc_value);
 		  } else if (g_four) {
-			  Tone(OctaveFour[6]+adc_value, 10);
-			  LCD_DrawString(10,90,"F4 Pressed");
+			  freq = OctaveFour[6];
+//			  Tone(OctaveFour[6]+adc_value, 10);
+			  LCD_DrawString(10,100,"G4 Pressed");
 		  }else if (a_four) {
-			  Tone(OctaveFour[7]+adc_value, 10);
-			  LCD_DrawString(10,90,"A4 Pressed");
+			  freq = OctaveFour[7];
+
+//			  Tone(OctaveFour[7]+adc_value, 10);
+			  LCD_DrawString(10,100,"A4 Pressed");
 		  } else if (b_four) {
-			  Tone(OctaveFour[8]+adc_value, 10);
-			  LCD_DrawString(10,90,"B4 Pressed");
+			  freq = OctaveFour[8];
+//			  Tone(OctaveFour[8]+adc_value, 10);
+			  LCD_DrawString(10,100,"B4 Pressed");
 		  }
+		  else {
+			  freq =OctaveFour[1];
+			  LCD_DrawString(10,100,"ONly Master Pressed");
+
+		  }
+
+		  Tone(freq+adc_value, 10);
+		  if (recording && prev_freq != (freq+adc_value) && HAL_GetTick()-timer3>100) {
+			  timer3=HAL_GetTick();
+//			  sprintf(buf)
+			  LCD_DrawString(10,80," Pressed");
+			  recording_append(freq+adc_value,HAL_GetTick()-record_timer);
+		  }
+		  sprintf(buf7,"Prev_freq:%d",prev_freq);
+		  LCD_DrawString(10,140,buf7);
+		  sprintf(buf8,"freq:%d",freq);
+		  LCD_DrawString(10,150,buf7);
+		  prev_freq = freq+adc_value;
 		  LCD_DrawString(10,80,"Master Pressed");
+		  char buf10[32];
+		  sprintf(buf10,"count:%04d",datacount);
+		  LCD_DrawString(10,180,buf10);
 
 	  }
 	  else {
@@ -324,14 +436,14 @@ int main(void)
 //		  prev_state3 = 0;
 //	  }
 
-	  sprintf(buf1,"TOP Value: %04d", top);     // Format the string (use %f if value is a float)
-	  sprintf(buf2, "Middle Value: %04x", middle);     // Format the string (use %f if value is a float)
-	  sprintf(buf3, "Botoom Value: %04x", bottom);     // Format the string (use %f if value is a float)
+//	  sprintf(buf1,"TOP Value: %04d", top);     // Format the string (use %f if value is a float)
+//	  sprintf(buf2, "Middle Value: %04x", middle);     // Format the string (use %f if value is a float)
+//	  sprintf(buf3, "Botoom Value: %04x", bottom);     // Format the string (use %f if value is a float)
 	  sprintf(buf4, "Pitch Value: %04x", NoteIndex);     // Format the string (use %f if value is a float)
 
-	  LCD_DrawString(10,40,buf1);
-	  LCD_DrawString(10,50,buf2);
-	  LCD_DrawString(10,60,buf3);
+//	  LCD_DrawString(10,40,buf1);
+//	  LCD_DrawString(10,50,buf2);
+//	  LCD_DrawString(10,60,buf3);
 	  LCD_DrawString(10,70,buf4);
 
 
@@ -469,6 +581,44 @@ static void MX_I2S2_Init(void)
 }
 
 /**
+  * @brief SPI1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI1_Init(void)
+{
+
+  /* USER CODE BEGIN SPI1_Init 0 */
+
+  /* USER CODE END SPI1_Init 0 */
+
+  /* USER CODE BEGIN SPI1_Init 1 */
+
+  /* USER CODE END SPI1_Init 1 */
+  /* SPI1 parameter configuration*/
+  hspi1.Instance = SPI1;
+  hspi1.Init.Mode = SPI_MODE_MASTER;
+  hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi1.Init.NSS = SPI_NSS_SOFT;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_128;
+  hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi1.Init.CRCPolynomial = 10;
+  if (HAL_SPI_Init(&hspi1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI1_Init 2 */
+
+  /* USER CODE END SPI1_Init 2 */
+
+}
+
+/**
   * @brief TIM1 Initialization Function
   * @param None
   * @retval None
@@ -578,10 +728,21 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOD_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(SD_CS_GPIO_Port, SD_CS_Pin, GPIO_PIN_SET);
+
+  /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOE, GPIO_PIN_1, GPIO_PIN_RESET);
+
+  /*Configure GPIO pins : PC13 PC7 PC8 PC9
+                           PC10 PC11 PC12 */
+  GPIO_InitStruct.Pin = GPIO_PIN_13|GPIO_PIN_7|GPIO_PIN_8|GPIO_PIN_9
+                          |GPIO_PIN_10|GPIO_PIN_11|GPIO_PIN_12;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PA0 */
   GPIO_InitStruct.Pin = GPIO_PIN_0;
@@ -589,11 +750,12 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PA4 PA5 PA6 */
-  GPIO_InitStruct.Pin = GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_6;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  /*Configure GPIO pin : SD_CS_Pin */
+  GPIO_InitStruct.Pin = SD_CS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(SD_CS_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PB14 */
   GPIO_InitStruct.Pin = GPIO_PIN_14;
@@ -607,14 +769,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
-
-  /*Configure GPIO pins : PC7 PC8 PC9 PC10
-                           PC11 PC12 */
-  GPIO_InitStruct.Pin = GPIO_PIN_7|GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10
-                          |GPIO_PIN_11|GPIO_PIN_12;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_PULLUP;
-  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PD2 */
   GPIO_InitStruct.Pin = GPIO_PIN_2;

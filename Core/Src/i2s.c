@@ -1,0 +1,118 @@
+/*
+ * i2s.c
+ *
+ *  Created on: Nov 12, 2026
+ *      Author: yiuki
+ */
+#include "i2s.h"
+
+
+int16_t  sine_lut[LUT_SIZE];
+int16_t  audio_buffer[AUDIO_BUFFER_SIZE];
+uint8_t  current_note_idx = 0;
+uint32_t frame_counter    = 0;
+uint32_t phase_acc        = 0; // 16.16 fixed-point phase accumulator
+volatile uint32_t active_phase_inc = 0; // 0 = Silence; >0 = Playing Note
+
+/* Pre-calculated 16.16 Fixed-Point Phase Increments for 48 kHz:
+ * Formula: (Freq_Hz * LUT_SIZE * 65536) / 48000 */
+const uint32_t scale_phase_inc[] = {
+    91626U,  // C4 (261.63 Hz)
+    102843U, // D4 (293.66 Hz)
+    115440U, // E4 (329.63 Hz)
+    122304U, // F4 (349.23 Hz)
+    137282U, // G4 (392.00 Hz)
+    154093U  // A4 (440.00 Hz)
+};
+
+typedef struct{
+	char* key;
+	int freq;
+} KeyMap_t ;
+
+//262, 294, 330, 349, 392, 440, 493,
+const KeyMap_t piano_keys[] = {
+	{"C3",131},
+	{"D3",147},
+	{"E3",165},
+	{"F3",175},
+	{"G3",196},
+	{"A3",222},
+	{"B3",247},
+	{"C4",262},
+	{"E4",294},
+	{"F4",330},
+	{"G4",349},
+	{"A4",392},
+//	{"A4S",466},
+	{"B4",440},
+	{"C5",493},
+	{"D5",523},
+	{"E5",659},
+	{"F5",698},
+	{"G5",784},
+	{"A5",880},
+	{"B5",988}
+};
+
+void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {
+    if (hi2s->Instance == SPI2) {
+        // Refill the first half while DMA is busy transmitting the second half
+        Fill_Audio_Buffer(&audio_buffer[0], AUDIO_BUFFER_SIZE / 2);
+    }
+}
+
+// 2. Fired when DMA finishes sending the SECOND half of audio_buffer
+void HAL_I2S_TxCpltCallback(I2S_HandleTypeDef *hi2s) {
+    if (hi2s->Instance == SPI2) {
+        // Refill the second half while DMA wraps around to the first half
+        Fill_Audio_Buffer(&audio_buffer[AUDIO_BUFFER_SIZE / 2], AUDIO_BUFFER_SIZE / 2);
+    }
+}
+
+// Runs inside DMA ISR using pure integer operations (takes < 30 microseconds!)
+void Fill_Audio_Buffer(int16_t *buf, uint16_t num_elements) {
+    uint32_t current_inc = active_phase_inc; // Snapshot volatile value
+
+    for (uint16_t i = 0; i < num_elements; i += 2) {
+        int16_t sample = 0;
+
+        if (current_inc > 0) {
+            uint8_t lut_idx = (uint8_t)((phase_acc >> 16) & (LUT_SIZE - 1));
+            sample = sine_lut[lut_idx];
+            phase_acc += current_inc;
+        } else {
+            sample    = 0; // Button released -> output silence
+            phase_acc = 0; // Reset phase to avoid clicks on next press
+        }
+
+        buf[i]     = sample; // Left Channel
+        buf[i + 1] = sample; // Right Channel
+    }
+}
+
+void Init_Sine_LUT(void) {
+    for (uint16_t i = 0; i < LUT_SIZE; i++) {
+        sine_lut[i] = (int16_t)(AMPLITUDE * sinf((2.0f * 3.14159265f * (float)i) / (float)LUT_SIZE));
+    }
+}
+
+void Set_I2S_Frequency(uint32_t freq_hz) {
+    if (freq_hz == 0) {
+        active_phase_inc = 0;
+    } else {
+        // Convert Hz to 16.16 fixed-point phase increment: (freq * 256 * 65536) / 48000
+        active_phase_inc = (uint32_t)(((uint64_t)freq_hz * LUT_SIZE * 65536ULL) / SAMPLE_RATE);
+    }
+}
+
+uint8_t read_and_write(char* label) {
+	uint8_t target_freq =0;
+	for (int i=0; i< sizeof(piano_keys)/sizeof(piano_keys[0]); i++) {
+		if (strcmp(piano_keys[i].key,label) == 0) {
+			target_freq = piano_keys[i].freq;
+		}
+		break;
+	}
+	return target_freq;
+}

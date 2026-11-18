@@ -10,6 +10,7 @@
 
 #include "stm32f1xx_hal.h"
 #include <math.h>
+#include <string.h>
 
 
 #define AUDIO_BUFFER_SIZE   512      // 256 stereo frames (Left + Right)

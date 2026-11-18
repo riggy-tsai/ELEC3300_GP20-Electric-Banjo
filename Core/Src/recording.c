@@ -50,25 +50,30 @@ void write_to_file_recording(char* name,FIL* myFILE) {
 	f_close(myFILE);
 }
 
-//char** read_file_number(char* name,DIR dir) {
-//	char name_list[32][32];
+int read_file_number(DIR* dir,FILINFO filinfo,char name_list[][32]) {
+//	char name_list[16][32];
 //	int i = 0;
-//	res = f_opendir(&dir, "/");
-//	int file_number=0;
-//	if(res==FR_OK) {
-//		for(;;) {
-//			res_dir = f_readdir(&dir, &filinfo);
-//			if((res_dir==FR_OK)&&(filinfo.fname[0]!= 0)) {
-//				strcpy(name_list[i++],filinfo.fname[0]);
-//				file_number++;
-//			}
-//			if (res_dir != FR_OK || filinfo.fname[0] == 0) break;
-//		}
-//	}
-//	f_closedir(&dir);
-////	sprintf(file_name, "file%d.csv", file_number);
-//	return name_list;
-//}
+	FRESULT res = f_opendir(dir, "/");
+	int file_number=0;
+	if(res==FR_OK) {
+		for(;;) {
+			res = f_readdir(dir, &filinfo);
+			if ((filinfo.fattrib & AM_DIR) || (filinfo.fattrib & AM_HID)) {
+				continue;
+			}
+			if((res==FR_OK)&&(filinfo.fname[0]!= 0)) {
+				strncpy(name_list[file_number], filinfo.fname,16-1);
+				name_list[file_number][sizeof(filinfo.fname)/sizeof(filinfo.fname[0])] = '\0'; // Guarantee null-termination
+				file_number++;				//				file_number++;
+			}
+			if (res != FR_OK || filinfo.fname[0] == 0) break;
+			if (file_number == 4) break;
+		}
+	}
+	f_closedir(dir);
+//	sprintf(file_name, "file%d.csv", file_number);
+	return file_number;
+}
 
 int read_from_file_recording(const char* name, FIL* myFILE, recording_t* out_array) {
     uint32_t count = 0;

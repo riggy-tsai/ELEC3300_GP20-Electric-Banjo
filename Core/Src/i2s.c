@@ -106,13 +106,13 @@ void Set_I2S_Frequency(uint32_t freq_hz) {
     }
 }
 
-uint8_t read_and_write(char* label) {
-	uint8_t target_freq =0;
+uint16_t read_and_write(char* label) {
+	uint16_t target_freq =0;
 	for (int i=0; i< sizeof(piano_keys)/sizeof(piano_keys[0]); i++) {
 		if (strcmp(piano_keys[i].key,label) == 0) {
 			target_freq = piano_keys[i].freq;
+			break;
 		}
-		break;
 	}
 	return target_freq;
 }

@@ -482,3 +482,62 @@ void LCD_DrawEllipse ( uint16_t usC, uint16_t usP, uint16_t SR, uint16_t LR, uin
 	
 }
 
+//void LCD_DrawMenu(char items[][16], uint8_t num_items, uint8_t selected_index) {
+//    const uint16_t MENU_START_X = LCD_DispWindow_Start_COLUMN;
+//    const uint16_t MENU_START_Y = LCD_DispWindow_Start_PAGE;
+//    const uint8_t MAX_ITEMS = 6;
+//    const uint8_t MAX_LINE_CHARS = 12;
+//
+//    char line_buf[MAX_LINE_CHARS + 1];
+//    line_buf[MAX_LINE_CHARS] = '\0';
+//
+//    if (num_items == 0 || items == NULL) {
+//        return;
+//    }
+//
+//    if (num_items > MAX_ITEMS) {
+//        num_items = MAX_ITEMS;
+//    }
+//    if (selected_index >= num_items) {
+//        selected_index = num_items - 1;
+//    }
+//
+//    for (uint8_t i = 0; i < MAX_ITEMS; i++) {
+//        uint16_t y = MENU_START_Y + (i * HEIGHT_EN_CHAR);
+//        const char *src = (i < num_items && items[i] != NULL) ? items[i] : "";
+//        uint8_t is_selected = (i == selected_index && i < num_items);
+//
+//        // Prefix: ">>" for selected, "  " for unselected
+//        line_buf[0] = is_selected ? '>' : ' ';
+//        line_buf[1] = is_selected ? '>' : ' ';
+//
+//        uint8_t c = 2;
+//        uint8_t s = 0;
+//        while (c < MAX_LINE_CHARS && src[s] != '\0') {
+//            char ch = src[s++];
+//            // Convert lowercase to UPPERCASE on selected row to appear heavier/bolder
+//            if (is_selected && ch >= 'a' && ch <= 'z') {
+//                ch -= 32;
+//            }
+//            line_buf[c++] = ch;
+//        }
+//        while (c < MAX_LINE_CHARS) {
+//            line_buf[c++] = ' ';
+//        }
+//
+//        LCD_DrawString(MENU_START_X, y, line_buf);
+//    }
+//}
+
+//void LCD_DrawMenu(char items[][16], int num_items, int selected_index) {
+//	for (int j =0; j < num_items;j++) {
+//		char buf[16];
+//		if (selected_index == j) {
+//			sprintf(buf,"> name:%s",items[2*j]); // why don't ask, no clue, apparently need to x2 to see all files
+//		}
+//		else {
+//			sprintf(buf,"name:%s",items[2*j]); // why don't ask, no clue, apparently need to x2 to see all files
+//		}
+//		LCD_DrawString(10,10+15*j,buf);
+//	}
+//}

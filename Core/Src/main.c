@@ -232,8 +232,8 @@ int main(void)
 ////
 //	HAL_Delay(500);
 
-//	  HAL_ADC_Start(&hadc1);
-//	  HAL_ADC_PollForConversion(&hadc1,100);
+	  HAL_ADC_Start(&hadc1);
+	  HAL_ADC_PollForConversion(&hadc1,100);
 	//	if (length>0) {
 //		char buf[32];
 //		sprintf(buf,"No.of file:%04d",length);
@@ -287,8 +287,8 @@ int main(void)
 //	  		LCD_DrawString(10,10+15*j,buf);
 //	  	}
 
-//	  uint16_t adc_value = HAL_ADC_GetValue(&hadc1);
-//	  adc_value = map(adc_value,10,4096,0,50);
+	  uint16_t adc_value = HAL_ADC_GetValue(&hadc1);
+	  adc_value = map(adc_value,10,4096,0,50);
 //	  sprintf(buf5,"ADC1 Value: %04d", adc_value);     // Format the string (use %f if value is a float)
 //	  LCD_DrawString(10,280,buf5);
 
@@ -388,17 +388,17 @@ int main(void)
 
 		    		  Set_I2S_Frequency(current_note.freq);
 
-//		              char buf12[32];
-//		              sprintf(buf12, "New Playing freq:%04d", (int)current_note.freq);
-//		              LCD_DrawString(10, 250, buf12);
-//		              sprintf(buf12, "Played note:%04d", (int)counter_for_playing_recording);
-//		              LCD_DrawString(10, 270, buf12);
+		              char buf12[32];
+		              sprintf(buf12, "New Playing freq:%04d", (int)current_note.freq);
+		              LCD_DrawString(10, 250, buf12);
+		              sprintf(buf12, "Played note:%04d", (int)counter_for_playing_recording);
+		              LCD_DrawString(10, 270, buf12);
 		              counter_for_playing_recording++;
 		          }
 		      }
 		      else {
 	              Tone(recorded_array[counter_for_playing_recording-1].freq, 10);
-//	    		  Set_I2S_Frequency(recorded_array[counter_for_playing_recording-1].freq);
+	    		  Set_I2S_Frequency(recorded_array[counter_for_playing_recording-1].freq);
 		      }
 		  }
 
@@ -442,20 +442,20 @@ int main(void)
 
 		  }
 
-		  Tone(freq, 10);
+		  Tone(freq+adc_value, 10);
 //		  Set_I2S_Frequency(freq);
 
-		  if (recording && prev_freq != (freq) && HAL_GetTick()-timer3>100) {
+		  if (recording && prev_freq != (freq+adc_value) && HAL_GetTick()-timer3>100) {
 			  timer3=HAL_GetTick();
 //			  sprintf(buf)
 			  LCD_DrawString(10,80," Pressed");
-			  recording_append(freq,HAL_GetTick()-record_timer);
+			  recording_append(freq+adc_value,HAL_GetTick()-record_timer);
 		  }
 //		  sprintf(buf7,"Prev_freq:%d",prev_freq);
 //		  LCD_DrawString(10,140,buf7);
 //		  sprintf(buf8,"freq:%d",freq);
 //		  LCD_DrawString(10,150,buf7);
-		  prev_freq = freq;
+		  prev_freq = freq+adc_value;
 //		  LCD_DrawString(10,80,"Master Pressed");
 //		  char buf10[32];
 //		  sprintf(buf10,"count:%04d",datacount);
@@ -472,7 +472,7 @@ int main(void)
 	  }
 
 	  if (master_button &&  HAL_GetTick() - timer1 < 150&& prev_state1) { // for making it last longer
-	  		  Tone(freq, 10);
+	  		  Tone(freq+adc_value, 10);
 	  	 }
 
 	  if (masterButton2 &&  HAL_GetTick() - timer4 > 100 && !prev_state3) {
@@ -525,20 +525,20 @@ int main(void)
 		  }
 
 //		  Tone(freq2, 10);
-		  Set_I2S_Frequency(freq2);
+		  Set_I2S_Frequency(freq2+adc_value);
 
-		  if (recording && prev_freq != (freq2) && HAL_GetTick()-timer5>100) {
+		  if (recording && prev_freq != (freq2+adc_value) && HAL_GetTick()-timer5>100) {
 			  timer5=HAL_GetTick();
 //			  sprintf(buf)
 			  LCD_DrawString(10,80," Pressed");
-			  recording_append(freq,HAL_GetTick()-record_timer);
+			  recording_append(freq2+adc_value,HAL_GetTick()-record_timer);
 		  }
 //		  sprintf(buf7,"Prev_freq:%d",prev_freq);
 //		  LCD_DrawString(10,140,buf7);
 		  char buf8[32];
 		  sprintf(buf8,"freq:%d",freq2);
 		  LCD_DrawString(10,300,buf8);
-		  prev_freq = freq2;
+		  prev_freq = freq2+adc_value;
 //		  LCD_DrawString(10,80,"Master Pressed");
 //		  char buf10[32];
 //		  sprintf(buf10,"count:%04d",datacount);
@@ -554,7 +554,7 @@ int main(void)
 		  Set_I2S_Frequency(0);
 	  }
 	  if (masterButton2 &&  HAL_GetTick() - timer4 < 150&& prev_state3) { // for making it last longer
-		  Set_I2S_Frequency(freq2);
+		  Set_I2S_Frequency(freq2+adc_value);
 	  }
 
 

@@ -50,29 +50,51 @@ void write_to_file_recording(char* name,FIL* myFILE) {
 	f_close(myFILE);
 }
 
-int read_file_number(DIR* dir,FILINFO filinfo,char name_list[][32]) {
-//	char name_list[16][32];
-//	int i = 0;
-	FRESULT res = f_opendir(dir, "/");
-	int file_number=0;
-	if(res==FR_OK) {
-		for(;;) {
-			res = f_readdir(dir, &filinfo);
-			if ((filinfo.fattrib & AM_DIR) || (filinfo.fattrib & AM_HID)) {
-				continue;
-			}
-			if((res==FR_OK)&&(filinfo.fname[0]!= 0)) {
-				strncpy(name_list[file_number], filinfo.fname,16-1);
-				name_list[file_number][sizeof(filinfo.fname)/sizeof(filinfo.fname[0])] = '\0'; // Guarantee null-termination
-				file_number++;				//				file_number++;
-			}
-			if (res != FR_OK || filinfo.fname[0] == 0) break;
-			if (file_number == 4) break;
-		}
-	}
-	f_closedir(dir);
-//	sprintf(file_name, "file%d.csv", file_number);
-	return file_number;
+int read_file_number(DIR *dir, FILINFO *filinfo, char name_list[][16], int max_files)
+{
+	memset(dir, 0, sizeof(DIR));
+	memset(filinfo, 0, sizeof(FILINFO));
+    FRESULT res = f_opendir(dir, "/");
+    int file_number = 1;
+
+    if (res == FR_OK)
+    {
+        for (;;)
+        {
+            res = f_readdir(dir, filinfo);
+
+            /* 1. ALWAYS check for error or end-of-directory first */
+            if (res != FR_OK || filinfo->fname[0] == 0)
+            {
+                break;
+            }
+
+            /* 2. Skip directories and hidden/system files */
+            if ((filinfo->fattrib & AM_DIR) || (filinfo->fattrib & AM_HID) || (filinfo->fattrib & AM_SYS))
+            {
+                continue;
+            }
+
+            /* 3. Safely copy filename into the 32-byte slot */
+            int character_len = strlen(filinfo->fname);
+            if (filinfo->fname[character_len-1]=='t' && filinfo->fname[character_len-2]=='x') {
+            	strncpy(name_list[file_number], filinfo->fname, 31);
+                name_list[file_number][31] = '\0';
+                file_number++;
+            }
+
+            if (file_number >= max_files)
+            {
+                break;
+            }
+        }
+        f_closedir(dir);
+    }
+    else {
+    	return res;
+    }
+
+    return file_number;
 }
 
 int read_from_file_recording(const char* name, FIL* myFILE, recording_t* out_array) {

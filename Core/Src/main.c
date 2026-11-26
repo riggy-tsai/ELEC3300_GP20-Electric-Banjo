@@ -28,6 +28,10 @@
 #include "fatfs.h"
 #include "recording.h"
 #include "ds1307_for_stm32_hal.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <ctype.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -36,7 +40,8 @@
 /* State Variables */
 char file_list[8][16] = {"Record"};
 uint32_t OctaveFour[13] = {100,247, 262, 294, 330, 349, 392, 440, 493, 600,700,800,900}; // Ocatve_4 Frequencies (C4->B4)
-//
+char rx_buf[2]= {0};
+#define RX_BUF_SIZE 512
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -50,6 +55,13 @@ extern volatile uint32_t active_phase_inc;
 DIR dir;
 extern volatile int current_item;
 extern volatile int length;
+uint8_t received_byte;              // Holds 1 incoming character at a time
+char received_message[512];          // Stores the full command (up to 63 chars)
+char rx_file_buf[512];          // Stores the full command (up to 63 chars)
+uint8_t message_length = 0;         // Current character count
+volatile uint8_t message_ready = 0; // Flag set to 1 when '\n' arrives
+volatile uint16_t rx_idx = 0;
+volatile uint32_t last_rx_time = 0;
 
 /* USER CODE END PD */
 
@@ -61,15 +73,22 @@ extern volatile int length;
 /* Private variables ---------------------------------------------------------*/
 ADC_HandleTypeDef hadc1;
 ADC_HandleTypeDef hadc2;
+ADC_HandleTypeDef hadc3;
 
-I2C_HandleTypeDef hi2c1;
+I2C_HandleTypeDef hi2c2;
 
 I2S_HandleTypeDef hi2s2;
 DMA_HandleTypeDef hdma_spi2_tx;
 
 SD_HandleTypeDef hsd;
 
+SPI_HandleTypeDef hspi1;
+DMA_HandleTypeDef hdma_spi1_tx;
+
 TIM_HandleTypeDef htim1;
+TIM_HandleTypeDef htim2;
+
+UART_HandleTypeDef huart2;
 
 SRAM_HandleTypeDef hsram1;
 
@@ -92,6 +111,74 @@ void LCD_DrawMenu(char items[][16], int num_items, int selected_index) {
 	}
 }
 
+void parse_input(const char *str)
+{
+    if (str == NULL || str[0] == '\0') {
+        return;
+    }
+
+    // Case 1: First char is a letter AND second char is a digit (e.g., "C5", "A4")
+    if (isalpha((unsigned char)str[0]) && isdigit((unsigned char)str[1])) {
+        // Your function here, e.g.:
+         uint16_t f = read_and_write((char *)str);
+         Set_I2S_Frequency(f);
+        return;
+    }
+
+    // Case 2: Entire string is a number (e.g., "440")
+    char *endptr;
+    long val = strtol(str, &endptr, 10);
+
+    if (endptr != str && *endptr == '\0') {
+        int num = (int)val;
+        // Use num here, e.g.:
+         Set_I2S_Frequency(num);
+    }
+}
+
+FRESULT save_raw_to_sd(const char *filename, const char *data, uint16_t data_len, FIL *file)
+{
+    UINT bw;
+    FRESULT res = f_open(file, filename, FA_CREATE_ALWAYS | FA_WRITE);
+    if (res == FR_OK) {
+        res = f_write(file, data, data_len, &bw);
+        f_close(file);
+    }
+    return res;
+}
+
+uint16_t get_average_freq(uint8_t b1, uint16_t f1,
+                          uint8_t b2, uint16_t f2,
+                          uint8_t b3, uint16_t f3,
+                          uint8_t b4, uint16_t f4)
+{
+    uint32_t sum = 0;
+    uint8_t count = 0;
+
+    if (b1 && f1 > 0) { sum += f1; count++; }
+    if (b2 && f2 > 0) { sum += f2; count++; }
+    if (b3 && f3 > 0) { sum += f3; count++; }
+    if (b4 && f4 > 0) { sum += f4; count++; }
+
+    if (count == 0) {
+        return 0;
+    }
+    return (uint16_t)(sum / count);
+}
+
+#define FB_WIDTH_BYTES  25   // 200 pixels wide
+#define FB_STRIDE       26   // +1 extra 0x00 byte so MOSI ends LOW
+#define FB_HEIGHT       120  // 120 rows (doubled to 240 PAL lines)
+
+#define LINE_TICKS      4608 // 64.0 us @ 72 MHz
+#define HSYNC_TICKS     338  // 4.7 us
+#define VSYNC_TICKS     4270 // 59.3 us
+#define VIDEO_START     864  // 12.0 us
+
+static uint8_t fb[FB_HEIGHT][FB_STRIDE];
+static volatile uint16_t current_line = 0;
+
+
 
 /* USER CODE END PV */
 
@@ -104,8 +191,12 @@ static void MX_TIM1_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_I2S2_Init(void);
 static void MX_SDIO_SD_Init(void);
-static void MX_I2C1_Init(void);
 static void MX_ADC2_Init(void);
+static void MX_USART2_UART_Init(void);
+static void MX_SPI1_Init(void);
+static void MX_TIM2_Init(void);
+static void MX_ADC3_Init(void);
+static void MX_I2C2_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -127,6 +218,87 @@ static void noTone()
     TIM1->CCR1 = 0; // Set Duty Cycle 0%
 }
 
+static void set_pixel(int x, int y, int on) {
+    if (x < 0 || x >= (FB_WIDTH_BYTES * 8) || y < 0 || y >= FB_HEIGHT) return;
+    if (on) fb[y][x >> 3] |=  (0x80 >> (x & 7));
+    else    fb[y][x >> 3] &= ~(0x80 >> (x & 7));
+}
+
+static void pal_start(void) {
+    // Configure SPI1 for DMA TX and enable it
+    SPI1->CR2 |= SPI_CR2_TXDMAEN;
+    SPI1->CR1 |= SPI_CR1_SPE;
+
+    // Point DMA1 Channel 3 to SPI1->DR
+    DMA1_Channel3->CCR &= ~DMA_CCR_EN;
+    DMA1_Channel3->CPAR = (uint32_t)&SPI1->DR;
+    DMA1_Channel3->CCR  = DMA_CCR_DIR | DMA_CCR_MINC | DMA_CCR_PL_1;
+
+    // Configure TIM2 for 64 us PAL lines (PWM Mode 2 on CH3 -> PB10)
+    TIM2->CR1   = 0;
+    TIM2->PSC   = 0;
+    TIM2->ARR   = LINE_TICKS - 1;
+    TIM2->CCMR2 = (7U << 4) | TIM_CCMR2_OC3PE; // CH3 PWM Mode 2 + Preload
+    TIM2->CCER  = TIM_CCER_CC3E;               // Enable CH3 output on PB10
+    TIM2->CCR3  = HSYNC_TICKS;                 // Sync pulse width on CH3
+    TIM2->CCR2  = VIDEO_START;                 // Video start trigger (internal)
+    TIM2->DIER  = TIM_DIER_UIE | TIM_DIER_CC2IE;
+    TIM2->EGR   = TIM_EGR_UG;
+    TIM2->CR1   = TIM_CR1_ARPE | TIM_CR1_CEN;
+}
+
+void pal_tim2_isr(void) {
+    if (TIM2->SR & TIM_SR_UIF) {
+        TIM2->SR &= ~TIM_SR_UIF;
+
+        current_line++;
+        if (current_line >= 312) current_line = 0;
+
+        uint16_t next_line = (current_line + 1 >= 312) ? 0 : (current_line + 1);
+        TIM2->CCR3 = (next_line < 3) ? VSYNC_TICKS : HSYNC_TICKS;
+    }
+
+    if (TIM2->SR & TIM_SR_CC2IF) {
+        TIM2->SR &= ~TIM_SR_CC2IF;
+
+        if (current_line >= 40 && current_line < 280) {
+            uint16_t row = (current_line - 40) >> 1;
+            DMA1_Channel3->CCR &= ~DMA_CCR_EN;
+            DMA1->IFCR = DMA_IFCR_CGIF3;
+            DMA1_Channel3->CMAR  = (uint32_t)fb[row];
+            DMA1_Channel3->CNDTR = FB_STRIDE;
+            DMA1_Channel3->CCR  |= DMA_CCR_EN;
+        }
+    }
+}
+
+static const uint8_t glyph_H[7] = {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11};
+static const uint8_t glyph_E[7] = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F};
+static const uint8_t glyph_L[7] = {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F};
+static const uint8_t glyph_O[7] = {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E};
+
+static void draw_glyph(int x, int y, const uint8_t glyph[7], int scale) {
+    for (int row = 0; row < 7; row++) {
+        for (int col = 0; col < 5; col++) {
+            if (glyph[row] & (0x10 >> col)) {
+                for (int sy = 0; sy < scale; sy++) {
+                    for (int sx = 0; sx < scale; sx++) {
+                        set_pixel(x + col * scale + sx, y + row * scale + sy, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void draw_hello(int x, int y, int scale) {
+    const uint8_t *word[5] = {glyph_H, glyph_E, glyph_L, glyph_L, glyph_O};
+    int step = 6 * scale; // 5px glyph + 1px space
+
+    for (int i = 0; i < 5; i++) {
+        draw_glyph(x + i * step, y, word[i], scale);
+    }
+}
 
 /* USER CODE END 0 */
 
@@ -166,8 +338,12 @@ int main(void)
   MX_I2S2_Init();
   MX_FATFS_Init();
   MX_SDIO_SD_Init();
-  MX_I2C1_Init();
   MX_ADC2_Init();
+  MX_USART2_UART_Init();
+  MX_SPI1_Init();
+  MX_TIM2_Init();
+  MX_ADC3_Init();
+  MX_I2C2_Init();
   /* USER CODE BEGIN 2 */
   LCD_INIT();
 //  char buf1[64];
@@ -205,12 +381,24 @@ int main(void)
   int select_state = 0;
   int master_button_state_3 = 0;
   int master_button_timer_3 = 0;
+  int master_button_state_4 = 0;
+  int master_button_timer_4 = 0;
+  uint16_t freq4=0;
+  uint16_t freq3=0;
+  int beep_active1 = 0;
+  int i2c_timer = 0;
+  char pending_filename[16] = {0};
+  int max_visible = 4;
+  int start_idx = 0;
+//  int play_from_
 
 
 //HAL_Delay(500); // Give SD card 500ms to power up
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
   HAL_ADCEx_Calibration_Start(&hadc1);
   HAL_ADCEx_Calibration_Start(&hadc2);
+  HAL_ADCEx_Calibration_Start(&hadc3);
+
   // 1. Build the sine wave lookup table once
 	Init_Sine_LUT();
 
@@ -228,7 +416,7 @@ int main(void)
 	FILINFO fno;
 
 	recording_t recorded_array[MAX_RECORDING_SIZE];
-	HAL_Delay(700); // Give SD card 500ms to power up
+	HAL_Delay(900); // Give SD card 500ms to power up
 	res = f_mount(&SDFatFS, (TCHAR const*)SDPath, 1);
 	if (res == FR_OK) {
 		LCD_DrawString(10,200,"SD installed and read to use");
@@ -259,7 +447,10 @@ int main(void)
 
 	  HAL_ADC_Start(&hadc2);
 	  HAL_ADC_PollForConversion(&hadc2,100);
-	//	if (length>0) {
+
+	  HAL_ADC_Start(&hadc3);
+	  HAL_ADC_PollForConversion(&hadc3,100);
+	  //	if (length>0) {
 //		char buf[32];
 //		sprintf(buf,"No.of file:%04d",length);
 //		LCD_DrawString(10,220,buf);
@@ -272,15 +463,15 @@ int main(void)
 
 		const char *DAYS_OF_WEEK[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
 		/* Start DS1307 timing. Pass user I2C handle pointer to function. */
-//		DS1307_Init(&hi2c1);
+		DS1307_Init(&hi2c2);
 		/* To test leap year correction. */
 //		DS1307_SetTimeZone(+8, 00);
-//		DS1307_SetDate(22);
+//		DS1307_SetDate(26);
 //		DS1307_SetMonth(11);
 //		DS1307_SetYear(2026);
 //		DS1307_SetDayOfWeek(4);
-//		DS1307_SetHour(2);
-//		DS1307_SetMinute(39);
+//		DS1307_SetHour(18);
+//		DS1307_SetMinute(14);
 //		DS1307_SetSecond(00);
 //	}
 
@@ -293,57 +484,169 @@ int main(void)
 		LCD_DrawString(10,180,buf12);
 	}
 	HAL_Delay(500);
+	HAL_UART_Receive_IT(&huart2, &received_byte, 1);
 
+	// Draw test pattern: white border + checkerboard
+	// Clear framebuffer
+//	for (int y = 0; y < FB_HEIGHT; y++) {
+//	    for (int x = 0; x < FB_STRIDE; x++) {
+//	        fb[y][x] = 0;
+//	    }
+//	}
 
+	// Draw centered "HELLO" (scale 4 = 116x28 pixels)
+//	draw_hello(42, 46, 4);
+
+//	pal_start();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+//	  __WFI();
+	  // Use 50ms timeout: fast enough for live notes, long enough to catch a full file dump
+	  if (rx_idx > 0 && (HAL_GetTick() - last_rx_time > 500))
+	  {
+	      uint16_t bytes_received = rx_idx;
+	      rx_file_buf[bytes_received] = '\0';
+
+	      char *data_start = rx_file_buf;
+	      uint16_t data_len = bytes_received;
+
+	      // 1. Check if this packet starts with "NAME:"
+	      if (strncmp(rx_file_buf, "NAME:", 5) == 0)
+	      {
+	          char *newline = strchr(rx_file_buf, '\n');
+	          size_t name_len = (newline != NULL)
+	                            ? (size_t)(newline - (rx_file_buf + 5))
+	                            : strlen(rx_file_buf + 5);
+
+	          // Strip trailing '\r' if present
+	          while (name_len > 0 && (rx_file_buf[5 + name_len - 1] == '\r' ||
+	                                  rx_file_buf[5 + name_len - 1] == '\n')) {
+	              name_len--;
+	          }
+	          if (name_len >= sizeof(pending_filename)) {
+	              name_len = sizeof(pending_filename) - 1;
+	          }
+
+	          memcpy(pending_filename, rx_file_buf + 5, name_len);
+	          pending_filename[name_len] = '\0';
+
+	          // If note data arrived in the same transfer, advance past the header
+	          if (newline != NULL) {
+	              data_start = newline + 1;
+	              data_len = bytes_received - (uint16_t)(data_start - rx_file_buf);
+	          } else {
+	              data_len = 0;
+	          }
+
+	          // Header arrived alone — wait for the next packet with the actual notes
+	          if (data_len == 0) {
+	              LCD_DrawString(10, 130, "Got name, waiting...");
+	              rx_idx = 0;
+	              continue;
+	          }
+	      }
+
+	      // 2. Save to SD if we have note data (contains ',' or a pending filename is set)
+	      if (strchr(data_start, ',') != NULL || pending_filename[0] != '\0')
+	      {
+	          char filename[16];
+	          if (pending_filename[0] != '\0') {
+	              strncpy(filename, pending_filename, sizeof(filename));
+	              pending_filename[0] = '\0'; // Clear after use
+	          } else {
+	              snprintf(filename, sizeof(filename), "bt%04lu.txt", HAL_GetTick() % 10000);
+	          }
+
+	          FRESULT save_res = save_raw_to_sd(filename, data_start, data_len, &myFILE);
+
+	          char msg[32];
+	          if (save_res == FR_OK) {
+	              snprintf(msg, sizeof(msg), "Saved: %s (%uB)", filename, data_len);
+	              length = read_file_number(&dir, &fno, file_list);
+	          } else {
+	              snprintf(msg, sizeof(msg), "SD Err: %d", save_res);
+	          }
+	          LCD_DrawString(10, 130, msg);
+	      }
+	      // 3. Single live command (e.g., "C5" or "440")
+	      else
+	      {
+	          rx_file_buf[strcspn(rx_file_buf, "\r\n")] = '\0';
+	          LCD_DrawString(10, 130, rx_file_buf);
+	          parse_input(rx_file_buf);
+	      }
+
+	      rx_idx = 0;
+	  }
+
+	  if ( HAL_GetTick() - i2c_timer > 1000) {
+		  i2c_timer = HAL_GetTick();
+
 //		LCD_DrawMenu(file_list,length,0);
-//		uint8_t date = DS1307_GetDate();
-//		uint8_t month = DS1307_GetMonth();
-//		uint16_t year = DS1307_GetYear();
-//		uint8_t dow = DS1307_GetDayOfWeek();
-//		uint8_t hour = DS1307_GetHour();
-//		uint8_t minute = DS1307_GetMinute();
-//		uint8_t seconds = DS1307_GetSecond();
-////		int8_t zone_hr = DS1307_GetTimeZoneHour();
-////		uint8_t zone_min = DS1307_GetTimeZoneMin();
-//		char buffer[32] = { 0 };
-//		sprintf(buffer, "Clock:%02d:%02d:%02d \n",
-//				hour, minute, seconds);
+		uint8_t date = DS1307_GetDate();
+		uint8_t month = DS1307_GetMonth();
+		uint16_t year = DS1307_GetYear();
+		uint8_t dow = DS1307_GetDayOfWeek();
+		uint8_t hour = DS1307_GetHour();
+		uint8_t minute = DS1307_GetMinute();
+		uint8_t seconds = DS1307_GetSecond();
+//		int8_t zone_hr = DS1307_GetTimeZoneHour();
+//		uint8_t zone_min = DS1307_GetTimeZoneMin();
+		char buffer[32] = { 0 };
+		sprintf(buffer, "Clock:%02d:%02d:%02d \n",
+				hour, minute, seconds);
 		/* May show warning below. Ignore and proceed. */
-//		HAL_UART_Transmit(&huart1, buffer, strlen(buffer), 1000);
-//		LCD_DrawString(0,70,buffer);
+//			HAL_UART_Transmit(&huart1, buffer, strlen(buffer), 1000);
+			LCD_DrawString(0,170,buffer);
+//			HAL_StatusTypeDef i2c_status = HAL_I2C_IsDeviceReady(&hi2c2, 0x68 << 1, 3, 100);
+//			char dbg[32];
+//			sprintf(dbg, "I2C Status: %d", i2c_status);
+//			LCD_DrawString(0, 50, dbg);
+	  }
 
 //		HAL_Delay(250);
 
-	  char buf20[32];
 
-	  uint16_t freq3 = HAL_ADC_GetValue(&hadc2);
-	  freq3 = map(freq3,10,4096,131,349);
-	  sprintf(buf20,"ADC2 Value: %04d", freq3);     // Format the string (use %f if value is a float)
-	  LCD_DrawString(10,260,buf20);
-//	  Set_I2S_Frequency(freq3);
+	  if (current_item >= max_visible) {
+	      start_idx = current_item - max_visible + 1;
+	  }
+	  if (current_item < max_visible) {
+		  start_idx = 0;
+	  }
 
-		for (int j =0; j < length;j++) {
-			char buf[12];
-			if (current_item == j) {
-				sprintf(buf,"> %s",file_list[j]);
-			}
-			else {
-				sprintf(buf,"%s",file_list[j]);
-			}
-			LCD_DrawString(10,20+15*j,buf);
-		}
+	  for (int i = 0; i < max_visible; i++) {
+	      int j = start_idx + i;
+	      char buf[20];
 
-	  char buf5[32];
+	      if (j < length) {
+	          if (current_item == j) {
+	              snprintf(buf, sizeof(buf), "> %-12s", file_list[j]);
+	          } else {
+	              snprintf(buf, sizeof(buf), "  %-12s", file_list[j]);
+	          }
+	      } else {
+	          snprintf(buf, sizeof(buf), "              "); // Clear unused rows
+	      }
+
+	      LCD_DrawString(10, 20 + 15 * i, buf);
+	  }
+
+	  char buf5[40];
+	  char buf6[40];
 	  uint16_t adc_value = HAL_ADC_GetValue(&hadc1);
 	  adc_value = map(adc_value,10,4096,0,50);
-	  sprintf(buf5,"ADC1 Value: %04d", adc_value);     // Format the string (use %f if value is a float)
-	  LCD_DrawString(10,280,buf5);
+//	  sprintf(buf5,"ADC1 Value: %04d", adc_value);     // Format the string (use %f if value is a float)
+//	  LCD_DrawString(10,280,buf5);
+
+//	  char buf10[16];
+//////
+//	  snprintf(buf10, sizeof(buf10), "BLE: %c,%c", rx_buf[0], rx_buf[1]);
+//	  LCD_DrawString(10,240,buf10);
+
 
 	  uint8_t first = HAL_GPIO_ReadPin(GPIOE,GPIO_PIN_5); // E5
 	  uint8_t second = HAL_GPIO_ReadPin(GPIOE,GPIO_PIN_6); // E6
@@ -353,40 +656,28 @@ int main(void)
 	  uint8_t bn2_second = HAL_GPIO_ReadPin(GPIOB,GPIO_PIN_8); // B8
 	  uint8_t bn2_third = HAL_GPIO_ReadPin(GPIOB,GPIO_PIN_1); // B1
 
-	  uint8_t masterButton1 = !HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_2); // C2
-	  uint8_t masterButton2 = !HAL_GPIO_ReadPin(GPIOD,GPIO_PIN_3); // D3
-	  uint8_t masterButton3 = HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_7); // A7
-	  uint8_t masterButton4 = HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_3); //  A5
+	  uint8_t masterButton1 = HAL_GPIO_ReadPin(GPIOB,GPIO_PIN_14); // C2
+	  uint8_t masterButton2 = HAL_GPIO_ReadPin(GPIOD,GPIO_PIN_3); // D3 tick
+	  uint8_t masterButton3 = HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_7); // C7 tick
+	  uint8_t masterButton4 = HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_3); //  C3 tick
 
-
-	  char buf1[32];
-	  char buf2[32];
-	  char buf3[32];
-	  char buf19[32];
-
-	  sprintf(buf1,"But01:%d",first);
-	  sprintf(buf2,"Masterbutton3:%d",masterButton3);
-	  sprintf(buf3,"But03:%d",third);
-//	  sprintf(buf19,"ButMaster:%d",masterButton2);
 //
-	  LCD_DrawString(10,140,buf1);
-	  LCD_DrawString(10,150,buf2);
-//	  LCD_DrawString(10,160,buf3);
-//	  LCD_DrawString(10,170,buf19);
+//	  char buf1[32];
+//	  char buf2[32];
+//	  char buf3[32];
+//	  char buf19[32];
+////
+//	  sprintf(buf1,"But01:%d",first);
+//	  sprintf(buf2,"sec:%d",second);
+//	  sprintf(buf3,"But03:%d",third);
+////	  sprintf(buf19,"ButMaster:%d",masterButton2);
+////
+//	  LCD_DrawString(10,120,buf1);
+//	  LCD_DrawString(10,135,buf2);
+//	  LCD_DrawString(10,150,buf3);
+////	  LCD_DrawString(10,170,buf19);
 
 	  uint8_t select = HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_13); // select
-
-	  // checking if recording started
-//	  uint8_t move_down  = HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_0); // Press down
-//	  if (move_down && !prev_state4 && HAL_GetTick() - timer6 > 500) {
-//		  prev_state4 = 1;
-//		  timer6 = HAL_GetTick();
-//		  current_item ++;
-//		  current_item = current_item%length;
-//	  }
-//	  else {
-//		  prev_state4 = 0;
-//	  }
 
 	  if ( select && strcmp(file_list[current_item],"Record")==0 && !prev_state2 && HAL_GetTick() - timer2 > 1000) {
 		  timer2 = HAL_GetTick() ;
@@ -394,8 +685,21 @@ int main(void)
 		  recording = (recording)? 0:1;
 		  record_timer = HAL_GetTick();
 		  if (!recording) {
+//				uint8_t date = DS1307_GetDate();
+//				uint8_t month = DS1307_GetMonth();
+//				uint16_t year = DS1307_GetYear();
+//				uint8_t dow = DS1307_GetDayOfWeek();
+				uint8_t hour = DS1307_GetHour();
+				uint8_t minute = DS1307_GetMinute();
+				uint8_t seconds = DS1307_GetSecond();
+		//		int8_t zone_hr = DS1307_GetTimeZoneHour();
+		//		uint8_t zone_min = DS1307_GetTimeZoneMin();
+				char buffer[32] = { 0 };
+				sprintf(buffer, "%02d:%02d:%02d.txt",
+						hour, minute, seconds);
+				buffer[32] = "\0";
 			  recording_append(9999999,HAL_GetTick()-record_timer);
-			  write_to_file_recording("fun.txt",&myFILE);
+			  write_to_file_recording(buffer,&myFILE);
 			  LCD_DrawString(10,160,"Write to file Completed");
 		  }
 	  } else {
@@ -410,16 +714,26 @@ int main(void)
 
 	  if ( select && strcmp(file_list[current_item],"Record")!=0 && !select_state && HAL_GetTick() - timer1 > 1000) {
 		  //playing recording
-		  timer1 = HAL_GetTick() ;
 		  select_state = 1;
-		int len = read_from_file_recording(file_list[current_item],&myFILE,recorded_array);
+		  timer1 = HAL_GetTick() ;
+		recording_t recorded_array[MAX_RECORDING_SIZE];
+		  int len = read_from_file_recording(file_list[current_item],&myFILE,recorded_array);
+		  char buf20[32];
+		  sprintf(buf20,"PLaying: %s",file_list[current_item]);
+		  LCD_DrawString(10,140,buf20);
+		  if (len == 0) {
+			  LCD_DrawString(10,160,"File doesn't exist");
+		  }
+		  else {
+			  counter_for_playing_recording = 0;
+			  record_playing = 1;
 
-		  counter_for_playing_recording = 0;
-		  record_playing = 1;
+		  }
 		  play_record_timer = HAL_GetTick();
-		  LCD_DrawString(10,140,"PLaying back");
+
 	  }
 	  else {
+		  select_state=0;
 		  prev_state1= 0;
 	  }
 
@@ -458,6 +772,28 @@ int main(void)
 
 	  }
 
+
+
+	  // Each button only stays "active" for 150ms after its rising-edge press
+	  uint8_t active1 = (HAL_GetTick() - timer1 < 150);
+	  uint8_t active2 = (HAL_GetTick() - timer4 < 150);
+	  uint8_t active3 = (HAL_GetTick() - master_button_timer_3 < 150);
+	  uint8_t active4 = (HAL_GetTick() - master_button_timer_4 < 150);
+	  uint16_t avg_freq = get_average_freq(
+	      active1, freq,
+	      active2, freq2,
+	      active3, freq3,
+	      active4, freq4
+	  );
+
+	  if (avg_freq > 0) {
+	      Set_I2S_Frequency(avg_freq + adc_value);
+	      Tone(avg_freq + adc_value, 10);
+	  }
+	  else if (!record_playing) {
+	      Set_I2S_Frequency(0);
+	      noTone();
+	  }
 
 	  if (masterButton1 &&  HAL_GetTick() - timer1 > 100 && !prev_state1 &&!cont ) {
 		  timer1 = HAL_GetTick() ;
@@ -527,7 +863,7 @@ int main(void)
 	  		  Tone(freq+adc_value, 10);
 	  	 }
 
-	  if (masterButton2 &&  HAL_GetTick() - timer4 > 100 && !prev_state3) {
+	  if (masterButton2 && !prev_state3 && HAL_GetTick() - timer4 > 100) {
 
 		  timer4 = HAL_GetTick() ;
 		  prev_state3 = 1;
@@ -541,7 +877,6 @@ int main(void)
 //			  Tone(OctaveFour[3]+adc_value, 10);
 //			  LCD_DrawString(10,100,"D4 Pressed");
 //			  Set_I2S_Frequency(read_and_write("D4")+adc_value);
-
 		  }
 		  else if (!first && second && !third) {
 			  freq2 = read_and_write("E5");
@@ -560,7 +895,6 @@ int main(void)
 		  }
 		  else if (first && !second && third) {
 			  freq2 = read_and_write("A5");
-
 //			  Tone(OctaveFour[7]+adc_value, 10);
 //			  LCD_DrawString(10,100,"A4 Pressed");
 		  }
@@ -595,36 +929,95 @@ int main(void)
 //		  LCD_DrawString(10,180,buf10);
 	  }
 	  // need to recover the following part later on
-	  else if (masterButton2) {
-		  prev_state3 = 1;
+//	  else if (masterButton2) {
+//		  prev_state3 = 1;
+//		  Set_I2S_Frequency(0);
+//	  }
+//	  else if (!masterButton2 || HAL_GetTick() - timer4 > 1000) {
+//		  prev_state3 = 0;
+////		  noTone();
+//		  Set_I2S_Frequency(0);
+//	  }
+//	  if (masterButton2 &&  HAL_GetTick() - timer4 < 150&& prev_state3) { // for making it last longer
+//		  Set_I2S_Frequency(freq2+adc_value);
+//	  }
+	  if (HAL_GetTick() - timer4 >= 150) {
 		  Set_I2S_Frequency(0);
 	  }
-	  else if (!masterButton2 || HAL_GetTick() - timer4 > 1000) {
-		  prev_state3 = 0;
-//		  noTone();
-		  Set_I2S_Frequency(0);
-	  }
-	  if (masterButton2 &&  HAL_GetTick() - timer4 < 150&& prev_state3) { // for making it last longer
-		  Set_I2S_Frequency(freq2+adc_value);
-	  }
+	  prev_state3 = masterButton2;
+	  char buf20[40];
+	  char buf21[40];
+
+//
+	  freq3 = HAL_ADC_GetValue(&hadc3);
+	  freq3 = map(freq3,0,4096,131,240);
+
+	  sprintf(buf20,"ADC  Value: %04d", freq3);     // Format the string (use %f if value is a float)
+	  LCD_DrawString(10,260,buf20);
+
+	  freq4 = HAL_ADC_GetValue(&hadc2);
+	  freq4 = map(freq4,0,4096,240,349);
+//	  sprintf(buf21,"ADC2 Value: %04d", freq4);     // Format the string (use %f if value is a float)
+//	  LCD_DrawString(10,280,buf21);
+//	  Set_I2S_Frequency(freq3);
 
 	  if (masterButton3 && HAL_GetTick() - master_button_timer_3 > 100&& !master_button_state_3) {
 		  master_button_timer_3 = HAL_GetTick();
 		  master_button_state_3 = 1;
-		  uint16_t freq3 = HAL_ADC_GetValue(&hadc2);
-		  freq3 = map(freq3,10,4096,131,247);
+//		  if (HAL_ADCEx_InjectedPollForConversion(&hadc2, 10) == HAL_OK) {
+//			  freq3 = HAL_ADCEx_InjectedGetValue(&hadc2, ADC_INJECTED_RANK_1);
+//			  freq4 = HAL_ADCEx_InjectedGetValue(&hadc2, ADC_INJECTED_RANK_2);
+//		  freq3 = HAL_ADC_GetValue(&hadc2);
+//		  uint16_t freq3 = HAL_ADC_GetValue(&hadc2);
+//		  freq3 = map(freq3,10,4096,131,349);
 		  uint16_t adc_value = HAL_ADC_GetValue(&hadc1);
 		  adc_value = map(adc_value,10,4096,0,50);
-		  sprintf(buf5,"ADC2 Value: %04d", freq3);     // Format the string (use %f if value is a float)
-		  LCD_DrawString(10,260,buf5);
-//		  Set_I2S_Frequency(freq3+adc_value);
+//		  sprintf(buf5,"ADC1 injected A5 Value: %04d", freq3);     // Format the string (use %f if value is a float)
+//		  LCD_DrawString(10,170,buf5);
+		  Set_I2S_Frequency(freq3+adc_value);
   		  Tone(freq3+adc_value, 10);
-
-
 	  }
-	  else {
-		  master_button_state_3= 0;
+	  else if (masterButton3) {
+		  master_button_state_3 = 1;
+		  noTone();
 	  }
+	  else if (!masterButton3 || HAL_GetTick() - master_button_timer_3 > 1000) {
+		  master_button_state_3 = 0;
+	  }
+//	  if (masterButton3 &&  HAL_GetTick() - master_button_timer_3 < 150&& master_button_state_3) { // for making it last longer
+//		  Tone(freq3+adc_value,10);
+//	  }
+
+	  if (masterButton4 && HAL_GetTick() - master_button_timer_4 > 100&& !master_button_state_4) {
+		  master_button_timer_4 = HAL_GetTick();
+		  master_button_state_4 = 1;
+//		  freq3 = HAL_ADCEx_InjectedGetValue(&hadc2, ADC_INJECTED_RANK_1);
+//		  freq4 = HAL_ADCEx_InjectedGetValue(&hadc2, ADC_INJECTED_RANK_2);
+//		  uint16_t freq4 = HAL_ADC_GetValue(&hadc3);
+
+//		  freq4 = map(freq4,10,4096,131,247);
+//		  uint16_t freq4 = HAL_ADC_GetValue(&hadc3);
+//		  freq4 = map(freq4,10,4096,131,349);
+		  uint16_t adc_value = HAL_ADC_GetValue(&hadc1);
+		  adc_value = map(adc_value,10,4096,0,50);
+//		  sprintf(buf6,"ADC2 PC2 Value: %04d", freq4);     // Format the string (use %f if value is a float)
+//		  LCD_DrawString(10,190,buf6);
+		  Set_I2S_Frequency(freq4+adc_value);
+  		  Tone(freq4+adc_value, 10);
+	  }
+	  else if (masterButton4) {
+		  master_button_state_4 = 1;
+		  noTone();
+	  }
+	  else if (!masterButton4 || HAL_GetTick() - master_button_timer_4 > 1000) {
+		  master_button_state_4 = 0;
+//		  noTone();
+//		  noTone();
+	  }
+//	  if (masterButton4 &&  HAL_GetTick() - master_button_timer_4 < 150&& master_button_state_4) { // for making it last longer
+//		  Tone(freq4+adc_value,10);
+//	  }
+
 
     /* USER CODE END WHILE */
 
@@ -748,7 +1141,7 @@ static void MX_ADC2_Init(void)
   /** Common config
   */
   hadc2.Instance = ADC2;
-  hadc2.Init.ScanConvMode = ADC_SCAN_DISABLE;
+  hadc2.Init.ScanConvMode = ADC_SCAN_ENABLE;
   hadc2.Init.ContinuousConvMode = ENABLE;
   hadc2.Init.DiscontinuousConvMode = DISABLE;
   hadc2.Init.ExternalTrigConv = ADC_SOFTWARE_START;
@@ -775,36 +1168,83 @@ static void MX_ADC2_Init(void)
 }
 
 /**
-  * @brief I2C1 Initialization Function
+  * @brief ADC3 Initialization Function
   * @param None
   * @retval None
   */
-static void MX_I2C1_Init(void)
+static void MX_ADC3_Init(void)
 {
 
-  /* USER CODE BEGIN I2C1_Init 0 */
+  /* USER CODE BEGIN ADC3_Init 0 */
 
-  /* USER CODE END I2C1_Init 0 */
+  /* USER CODE END ADC3_Init 0 */
 
-  /* USER CODE BEGIN I2C1_Init 1 */
+  ADC_ChannelConfTypeDef sConfig = {0};
 
-  /* USER CODE END I2C1_Init 1 */
-  hi2c1.Instance = I2C1;
-  hi2c1.Init.ClockSpeed = 100000;
-  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
-  hi2c1.Init.OwnAddress1 = 0;
-  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
-  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-  hi2c1.Init.OwnAddress2 = 0;
-  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  /* USER CODE BEGIN ADC3_Init 1 */
+
+  /* USER CODE END ADC3_Init 1 */
+
+  /** Common config
+  */
+  hadc3.Instance = ADC3;
+  hadc3.Init.ScanConvMode = ADC_SCAN_DISABLE;
+  hadc3.Init.ContinuousConvMode = ENABLE;
+  hadc3.Init.DiscontinuousConvMode = DISABLE;
+  hadc3.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc3.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc3.Init.NbrOfConversion = 1;
+  if (HAL_ADC_Init(&hadc3) != HAL_OK)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN I2C1_Init 2 */
 
-  /* USER CODE END I2C1_Init 2 */
+  /** Configure Regular Channel
+  */
+  sConfig.Channel = ADC_CHANNEL_12;
+  sConfig.Rank = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_1CYCLE_5;
+  if (HAL_ADC_ConfigChannel(&hadc3, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC3_Init 2 */
+
+  /* USER CODE END ADC3_Init 2 */
+
+}
+
+/**
+  * @brief I2C2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C2_Init(void)
+{
+
+  /* USER CODE BEGIN I2C2_Init 0 */
+
+  /* USER CODE END I2C2_Init 0 */
+
+  /* USER CODE BEGIN I2C2_Init 1 */
+
+  /* USER CODE END I2C2_Init 1 */
+  hi2c2.Instance = I2C2;
+  hi2c2.Init.ClockSpeed = 100000;
+  hi2c2.Init.DutyCycle = I2C_DUTYCYCLE_2;
+  hi2c2.Init.OwnAddress1 = 0;
+  hi2c2.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c2.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c2.Init.OwnAddress2 = 0;
+  hi2c2.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c2.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C2_Init 2 */
+
+  /* USER CODE END I2C2_Init 2 */
 
 }
 
@@ -870,6 +1310,44 @@ static void MX_SDIO_SD_Init(void)
   /* USER CODE BEGIN SDIO_Init 2 */
 
   /* USER CODE END SDIO_Init 2 */
+
+}
+
+/**
+  * @brief SPI1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI1_Init(void)
+{
+
+  /* USER CODE BEGIN SPI1_Init 0 */
+
+  /* USER CODE END SPI1_Init 0 */
+
+  /* USER CODE BEGIN SPI1_Init 1 */
+
+  /* USER CODE END SPI1_Init 1 */
+  /* SPI1 parameter configuration*/
+  hspi1.Instance = SPI1;
+  hspi1.Init.Mode = SPI_MODE_MASTER;
+  hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi1.Init.NSS = SPI_NSS_SOFT;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;
+  hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi1.Init.CRCPolynomial = 10;
+  if (HAL_SPI_Init(&hspi1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI1_Init 2 */
+
+  /* USER CODE END SPI1_Init 2 */
 
 }
 
@@ -949,6 +1427,84 @@ static void MX_TIM1_Init(void)
 }
 
 /**
+  * @brief TIM2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM2_Init(void)
+{
+
+  /* USER CODE BEGIN TIM2_Init 0 */
+
+  /* USER CODE END TIM2_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM2_Init 1 */
+
+  /* USER CODE END TIM2_Init 1 */
+  htim2.Instance = TIM2;
+  htim2.Init.Prescaler = 0;
+  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim2.Init.Period = 65535;
+  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM2_Init 2 */
+
+  /* USER CODE END TIM2_Init 2 */
+
+}
+
+/**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
   * Enable DMA controller clock
   */
 static void MX_DMA_Init(void)
@@ -958,6 +1514,9 @@ static void MX_DMA_Init(void)
   __HAL_RCC_DMA1_CLK_ENABLE();
 
   /* DMA interrupt init */
+  /* DMA1_Channel3_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel3_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel3_IRQn);
   /* DMA1_Channel5_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Channel5_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel5_IRQn);
@@ -1003,8 +1562,8 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PC2 PC3 PC7 */
-  GPIO_InitStruct.Pin = GPIO_PIN_2|GPIO_PIN_3|GPIO_PIN_7;
+  /*Configure GPIO pins : PC3 PC7 */
+  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_7;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLDOWN;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
@@ -1028,10 +1587,16 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PB1 PB14 */
-  GPIO_InitStruct.Pin = GPIO_PIN_1|GPIO_PIN_14;
+  /*Configure GPIO pin : PB1 */
+  GPIO_InitStruct.Pin = GPIO_PIN_1;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PB14 */
+  GPIO_InitStruct.Pin = GPIO_PIN_14;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PD12 */
@@ -1126,7 +1691,28 @@ static void MX_FSMC_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/* USER CODE BEGIN 4 */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART2)
+    {
+        if (rx_idx < RX_BUF_SIZE - 1)
+        {
+            rx_file_buf[rx_idx++] = received_byte;
+        }
+        last_rx_time = HAL_GetTick();
+        HAL_UART_Receive_IT(&huart2, &received_byte, 1);
+    }
+}
 
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART2)
+    {
+        __HAL_UART_CLEAR_OREFLAG(huart);
+        HAL_UART_Receive_IT(&huart2, &received_byte, 1);
+    }
+}
 /* USER CODE END 4 */
 
 /**

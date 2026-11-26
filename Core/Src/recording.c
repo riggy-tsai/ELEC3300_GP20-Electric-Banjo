@@ -115,6 +115,9 @@ int read_from_file_recording(const char* name, FIL* myFILE, recording_t* out_arr
         }
         f_close(myFILE);
     }
+    else {
+    	count = 0;
+    }
 
     return count;
 }

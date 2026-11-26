@@ -33,7 +33,13 @@ typedef struct{
 //262, 294, 330, 349, 392, 440, 493,
 const KeyMap_t piano_keys[] = {
     {"REST", 0},
-
+	{"C2",65},
+	{"D2",73},
+	{"E2",82},
+	{"F2",87},
+	{"G2",98},
+	{"A2",110},
+	{"B2",123},
     {"C3",  131},
     {"C3S", 139},
     {"D3",  147},
@@ -72,7 +78,30 @@ const KeyMap_t piano_keys[] = {
     {"A5",  880},
     {"A5S", 932},
     {"B5",  988},
-    {"C6",  1047}
+    {"C6",  1047},
+	{"C6S", 1109},
+	{"D6",  1175},
+	{"D6S", 1245},
+	{"E6",  1319},
+	{"F6",  1397},
+	{"F6S", 1480},
+	{"G6",  1568},
+	{"G6S", 1661},
+	{"A6",  1760},
+	{"A6S", 1865},
+	{"B6",  1976},
+	{"C7",  2093},
+	{"C7S", 2217},
+	{"D7",  2349},
+	{"D7S", 2489},
+	{"E7",  2637},
+	{"F7",  2794},
+	{"F7S", 2960},
+	{"G7",  3136},
+	{"G7S", 3322},
+	{"A7",  3520},
+	{"A7S", 3729},
+	{"B7",  3951},
 };
 
 void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {
@@ -136,3 +165,13 @@ uint16_t read_and_write(char* label) {
 	}
 	return target_freq;
 }
+
+const char* freq_to_label(uint16_t target_freq) {
+    for (int i = 0; i < sizeof(piano_keys) / sizeof(piano_keys[0]); i++) {
+        if (piano_keys[i].freq == target_freq) {
+            return piano_keys[i].key;
+        }
+    }
+    return "NONE"; // or return NULL;
+}
+

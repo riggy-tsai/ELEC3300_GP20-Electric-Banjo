@@ -66,6 +66,7 @@ const KeyMap_t piano_keys[] = {
     {"A4",  440},
     {"A4S", 466},
     {"B4",  494},
+
     {"C5",  523},
     {"C5S", 554},
     {"D5",  587},
@@ -78,6 +79,7 @@ const KeyMap_t piano_keys[] = {
     {"A5",  880},
     {"A5S", 932},
     {"B5",  988},
+
     {"C6",  1047},
 	{"C6S", 1109},
 	{"D6",  1175},
@@ -90,6 +92,7 @@ const KeyMap_t piano_keys[] = {
 	{"A6",  1760},
 	{"A6S", 1865},
 	{"B6",  1976},
+
 	{"C7",  2093},
 	{"C7S", 2217},
 	{"D7",  2349},
@@ -168,7 +171,7 @@ uint16_t read_and_write(char* label) {
 
 const char* freq_to_label(uint16_t target_freq) {
     for (int i = 0; i < sizeof(piano_keys) / sizeof(piano_keys[0]); i++) {
-        if (piano_keys[i].freq == target_freq) {
+        if (piano_keys[i].freq >= target_freq) {
             return piano_keys[i].key;
         }
     }

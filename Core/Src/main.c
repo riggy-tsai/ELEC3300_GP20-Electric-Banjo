@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include "pal_font.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -42,6 +43,7 @@ char file_list[8][16] = {"Record"};
 uint32_t OctaveFour[13] = {100,247, 262, 294, 330, 349, 392, 440, 493, 600,700,800,900}; // Ocatve_4 Frequencies (C4->B4)
 char rx_buf[2]= {0};
 #define RX_BUF_SIZE 512
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -52,7 +54,8 @@ extern uint8_t current_note_idx;
 extern uint32_t frame_counter;
 extern uint32_t phase_acc;
 extern volatile uint32_t active_phase_inc;
-DIR dir;
+static DIR dir;
+static FILINFO fno;
 extern volatile int current_item;
 extern volatile int length;
 uint8_t received_byte;              // Holds 1 incoming character at a time
@@ -86,13 +89,16 @@ SPI_HandleTypeDef hspi1;
 DMA_HandleTypeDef hdma_spi1_tx;
 
 TIM_HandleTypeDef htim1;
-TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
 
 UART_HandleTypeDef huart2;
 
 SRAM_HandleTypeDef hsram1;
 
 /* USER CODE BEGIN PV */
+const char *sheet[5] = {"", "", "", "", ""};
+int sheet_count = 0;
+
 static void Tone(uint32_t Frequency, uint32_t Duration);
 static void noTone();
 int map(int value,int curr_min,int curr_max, int new_min,int new_max) {
@@ -109,6 +115,19 @@ void LCD_DrawMenu(char items[][16], int num_items, int selected_index) {
 		}
 		LCD_DrawString(10,20+15*j,buf);
 	}
+}
+
+
+void append_note(const char *array[5], int *count, const char *label) {
+    if (*count < 5) {
+        array[*count] = label;
+        (*count)++;
+    } else {
+        for (int i = 0; i < 4; i++) {
+            array[i] = array[i + 1];
+        }
+        array[4] = label;
+    }
 }
 
 void parse_input(const char *str)
@@ -194,9 +213,9 @@ static void MX_SDIO_SD_Init(void);
 static void MX_ADC2_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_SPI1_Init(void);
-static void MX_TIM2_Init(void);
 static void MX_ADC3_Init(void);
 static void MX_I2C2_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -218,7 +237,8 @@ static void noTone()
     TIM1->CCR1 = 0; // Set Duty Cycle 0%
 }
 
-static void set_pixel(int x, int y, int on) {
+void set_pixel(int x, int y, int on) {
+	if (x < 0 || x >= 200 || y < 0 || y >= 120) return;
     if (x < 0 || x >= (FB_WIDTH_BYTES * 8) || y < 0 || y >= FB_HEIGHT) return;
     if (on) fb[y][x >> 3] |=  (0x80 >> (x & 7));
     else    fb[y][x >> 3] &= ~(0x80 >> (x & 7));
@@ -234,40 +254,47 @@ static void pal_start(void) {
     DMA1_Channel3->CPAR = (uint32_t)&SPI1->DR;
     DMA1_Channel3->CCR  = DMA_CCR_DIR | DMA_CCR_MINC | DMA_CCR_PL_1;
 
-    // Configure TIM2 for 64 us PAL lines (PWM Mode 2 on CH3 -> PB10)
-    TIM2->CR1   = 0;
-    TIM2->PSC   = 0;
-    TIM2->ARR   = LINE_TICKS - 1;
-    TIM2->CCMR2 = (7U << 4) | TIM_CCMR2_OC3PE; // CH3 PWM Mode 2 + Preload
-    TIM2->CCER  = TIM_CCER_CC3E;               // Enable CH3 output on PB10
-    TIM2->CCR3  = HSYNC_TICKS;                 // Sync pulse width on CH3
-    TIM2->CCR2  = VIDEO_START;                 // Video start trigger (internal)
-    TIM2->DIER  = TIM_DIER_UIE | TIM_DIER_CC2IE;
-    TIM2->EGR   = TIM_EGR_UG;
-    TIM2->CR1   = TIM_CR1_ARPE | TIM_CR1_CEN;
+    // Configure TIM3 for 64 us PAL lines (PWM Mode 2 on CH2 -> PB5)
+    TIM3->CR1   = 0;
+    TIM3->PSC   = 0;
+    TIM3->ARR   = LINE_TICKS - 1;
+    TIM3->CCMR1 = (7U << 12) | TIM_CCMR1_OC2PE; // CH2: PWM Mode 2 + Preload
+    TIM3->CCER  = TIM_CCER_CC2E;                // Enable CH2 output on PB5
+    TIM3->CCR2  = HSYNC_TICKS;                  // Sync pulse width on CH2
+    TIM3->CCR1  = VIDEO_START;                  // Video start trigger on CH1
+    TIM3->DIER  = TIM_DIER_UIE | TIM_DIER_CC1IE;
+    TIM3->EGR   = TIM_EGR_UG;
+    TIM3->CR1   = TIM_CR1_ARPE | TIM_CR1_CEN;
 }
 
-void pal_tim2_isr(void) {
-    if (TIM2->SR & TIM_SR_UIF) {
-        TIM2->SR &= ~TIM_SR_UIF;
+void pal_tim3_isr(void) {
+    if (TIM3->SR & TIM_SR_UIF) {
+        TIM3->SR &= ~TIM_SR_UIF;
 
         current_line++;
         if (current_line >= 312) current_line = 0;
 
         uint16_t next_line = (current_line + 1 >= 312) ? 0 : (current_line + 1);
-        TIM2->CCR3 = (next_line < 3) ? VSYNC_TICKS : HSYNC_TICKS;
+        TIM3->CCR2 = (next_line < 3) ? VSYNC_TICKS : HSYNC_TICKS;
     }
 
-    if (TIM2->SR & TIM_SR_CC2IF) {
-        TIM2->SR &= ~TIM_SR_CC2IF;
+    if (TIM3->SR & TIM_SR_CC1IF) {
+        TIM3->SR &= ~TIM_SR_CC1IF;
 
-        if (current_line >= 40 && current_line < 280) {
+        if (current_line >= 40 && current_line < 240) {
             uint16_t row = (current_line - 40) >> 1;
+
+            // 1. Prepare DMA while timing doesn't matter yet
             DMA1_Channel3->CCR &= ~DMA_CCR_EN;
             DMA1->IFCR = DMA_IFCR_CGIF3;
             DMA1_Channel3->CMAR  = (uint32_t)fb[row];
             DMA1_Channel3->CNDTR = FB_STRIDE;
-            DMA1_Channel3->CCR  |= DMA_CCR_EN;
+
+            // 2. Wait for an exact hardware timer tick to cancel interrupt latency
+            while (TIM3->CNT < (VIDEO_START + 500));
+
+            // 3. Fire DMA at the exact same horizontal position every line
+            DMA1_Channel3->CCR |= DMA_CCR_EN;
         }
     }
 }
@@ -341,9 +368,9 @@ int main(void)
   MX_ADC2_Init();
   MX_USART2_UART_Init();
   MX_SPI1_Init();
-  MX_TIM2_Init();
   MX_ADC3_Init();
   MX_I2C2_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   LCD_INIT();
 //  char buf1[64];
@@ -390,6 +417,10 @@ int main(void)
   char pending_filename[16] = {0};
   int max_visible = 4;
   int start_idx = 0;
+  int append_timer = 0;
+  int len = 0;
+//  char *sheet[5];
+
 //  int play_from_
 
 
@@ -413,12 +444,13 @@ int main(void)
 	UINT numberofbytes;
 	FRESULT res;
 	char* FileName;
-	FILINFO fno;
 
 	recording_t recorded_array[MAX_RECORDING_SIZE];
 	HAL_Delay(900); // Give SD card 500ms to power up
 	res = f_mount(&SDFatFS, (TCHAR const*)SDPath, 1);
 	if (res == FR_OK) {
+		char buff2[32];
+		sprintf(buff2,"OK code:%04d",res);
 		LCD_DrawString(10,200,"SD installed and read to use");
 	} else {
 		char buf13[32];
@@ -428,10 +460,10 @@ int main(void)
 
 
 	// reading directory from memory
-	LCD_DrawString(10,220,"All working until now");
+//	LCD_DrawString(10,220,"All working until now");
 	HAL_Delay(500); // Give SD card 500ms to power up
 
-	length = read_file_number(&dir,&fno,file_list);
+	length = read_file_number(&dir,&fno,file_list,10);
 //	char buf14[32];
 //	sprintf(buf14,"Error code:%04d",length);
 //	LCD_DrawString(10,230,buf14);
@@ -440,7 +472,7 @@ int main(void)
 ////	strcpy(file_list,);
 
 ////
-	HAL_Delay(500);
+	HAL_Delay(700);
 
 	  HAL_ADC_Start(&hadc1);
 	  HAL_ADC_PollForConversion(&hadc1,100);
@@ -459,7 +491,7 @@ int main(void)
 //		LCD_DrawString(10,220,"Error in reading dir");
 //
 //	}
-		HAL_Delay(500);
+		HAL_Delay(700);
 
 		const char *DAYS_OF_WEEK[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
 		/* Start DS1307 timing. Pass user I2C handle pointer to function. */
@@ -476,35 +508,38 @@ int main(void)
 //	}
 
 	//loading from memory
-	int len = read_from_file_recording("fun.txt",&myFILE,recorded_array);
+//	int len = read_from_file_recording("fun.txt",&myFILE,recorded_array);
 //	int len = 0;
-	if (len >0 ) {
-		char buf12[32];
-		sprintf(buf12,"No.of notes:%04d",len);
-		LCD_DrawString(10,180,buf12);
-	}
-	HAL_Delay(500);
+//	if (len >0 ) {
+//		char buf12[32];
+//		sprintf(buf12,"No.of notes:%04d",len);
+//		LCD_DrawString(10,180,buf12);
+//	}
+	HAL_Delay(700);
 	HAL_UART_Receive_IT(&huart2, &received_byte, 1);
 
 	// Draw test pattern: white border + checkerboard
 	// Clear framebuffer
-//	for (int y = 0; y < FB_HEIGHT; y++) {
-//	    for (int x = 0; x < FB_STRIDE; x++) {
-//	        fb[y][x] = 0;
-//	    }
-//	}
+	for (int y = 0; y < FB_HEIGHT; y++) {
+	    for (int x = 0; x < FB_STRIDE; x++) {
+	        fb[y][x] = 0;
+	    }
+	}
 
 	// Draw centered "HELLO" (scale 4 = 116x28 pixels)
 //	draw_hello(42, 46, 4);
 
-//	pal_start();
+	pal_start();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-//	  __WFI();
+//	  drawString(10, 10, "STM32 PAL VIDEO\nLINE 2: OK");
+//	  const char *sheet[5] = {"C4", "E4", "G4", "B4", "C5"};
+//	  drawMusicSheet(10, 70, sheet);
+//	  drawMusicSheet(10, 70, sheet);
 	  // Use 50ms timeout: fast enough for live notes, long enough to catch a full file dump
 	  if (rx_idx > 0 && (HAL_GetTick() - last_rx_time > 500))
 	  {
@@ -560,16 +595,19 @@ int main(void)
 	          } else {
 	              snprintf(filename, sizeof(filename), "bt%04lu.txt", HAL_GetTick() % 10000);
 	          }
+			  TIM3->CR1 &= ~TIM_CR1_CEN;                              // Pause PAL video
 
 	          FRESULT save_res = save_raw_to_sd(filename, data_start, data_len, &myFILE);
 
 	          char msg[32];
 	          if (save_res == FR_OK) {
 	              snprintf(msg, sizeof(msg), "Saved: %s (%uB)", filename, data_len);
-	              length = read_file_number(&dir, &fno, file_list);
+	              length = read_file_number(&dir, &fno, file_list,10);
 	          } else {
 	              snprintf(msg, sizeof(msg), "SD Err: %d", save_res);
 	          }
+			  TIM3->CR1 |= TIM_CR1_CEN;      // Resume PAL video
+
 	          LCD_DrawString(10, 130, msg);
 	      }
 	      // 3. Single live command (e.g., "C5" or "440")
@@ -587,25 +625,27 @@ int main(void)
 		  i2c_timer = HAL_GetTick();
 
 //		LCD_DrawMenu(file_list,length,0);
-		uint8_t date = DS1307_GetDate();
-		uint8_t month = DS1307_GetMonth();
-		uint16_t year = DS1307_GetYear();
-		uint8_t dow = DS1307_GetDayOfWeek();
 		uint8_t hour = DS1307_GetHour();
 		uint8_t minute = DS1307_GetMinute();
 		uint8_t seconds = DS1307_GetSecond();
 //		int8_t zone_hr = DS1307_GetTimeZoneHour();
 //		uint8_t zone_min = DS1307_GetTimeZoneMin();
 		char buffer[32] = { 0 };
-		sprintf(buffer, "Clock:%02d:%02d:%02d \n",
+		sprintf(buffer,"Time:%02d:%02d:%02d",
 				hour, minute, seconds);
 		/* May show warning below. Ignore and proceed. */
 //			HAL_UART_Transmit(&huart1, buffer, strlen(buffer), 1000);
-			LCD_DrawString(0,170,buffer);
+			LCD_DrawString(0,80,buffer);
+			drawString(0, 10, buffer);
+
 //			HAL_StatusTypeDef i2c_status = HAL_I2C_IsDeviceReady(&hi2c2, 0x68 << 1, 3, 100);
 //			char dbg[32];
 //			sprintf(dbg, "I2C Status: %d", i2c_status);
 //			LCD_DrawString(0, 50, dbg);
+//			const char *sheet[5] = {"C4", "E4", "", "", ""}; // Draws C4 and E4, leaves the last 3 slots blank
+//			drawMusicSheet(10, 35, sheet);
+			drawMusicSheet(0, 55, sheet);
+
 	  }
 
 //		HAL_Delay(250);
@@ -660,7 +700,6 @@ int main(void)
 	  uint8_t masterButton2 = HAL_GPIO_ReadPin(GPIOD,GPIO_PIN_3); // D3 tick
 	  uint8_t masterButton3 = HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_7); // C7 tick
 	  uint8_t masterButton4 = HAL_GPIO_ReadPin(GPIOC,GPIO_PIN_3); //  C3 tick
-
 //
 //	  char buf1[32];
 //	  char buf2[32];
@@ -682,6 +721,9 @@ int main(void)
 	  if ( select && strcmp(file_list[current_item],"Record")==0 && !prev_state2 && HAL_GetTick() - timer2 > 1000) {
 		  timer2 = HAL_GetTick() ;
 		  prev_state2 = 1;
+//		  if (!recording) {
+//			  record_timer = HAL_GetTick();
+//		  }
 		  recording = (recording)? 0:1;
 		  record_timer = HAL_GetTick();
 		  if (!recording) {
@@ -695,12 +737,26 @@ int main(void)
 		//		int8_t zone_hr = DS1307_GetTimeZoneHour();
 		//		uint8_t zone_min = DS1307_GetTimeZoneMin();
 				char buffer[32] = { 0 };
-				sprintf(buffer, "%02d:%02d:%02d.txt",
+				snprintf(buffer, sizeof(buffer),"b%02d%02d%02d.txt",
 						hour, minute, seconds);
-				buffer[32] = "\0";
+//				buffer[32] = "";
 			  recording_append(9999999,HAL_GetTick()-record_timer);
-			  write_to_file_recording(buffer,&myFILE);
-			  LCD_DrawString(10,160,"Write to file Completed");
+			  TIM3->CR1 &= ~TIM_CR1_CEN;                              // Pause PAL video
+			  int success = write_to_file_recording(buffer,&myFILE);
+			  if (!success) {
+				  LCD_DrawString(10,160,"Write to file Completed");
+			  }
+			  else {
+				  char buffe[32];
+				  sprintf(buffe,"Error code: %04d",success);
+				  LCD_DrawString(10,160,buffe);
+			  }
+			length = read_file_number(&dir,&fno,file_list,10);
+
+			  TIM3->CR1 |= TIM_CR1_CEN;      // Resume PAL video
+		  } else {
+			  datacount = 0 ;
+			  record_timer = HAL_GetTick();
 		  }
 	  } else {
 		  prev_state2 = 0;
@@ -716,8 +772,8 @@ int main(void)
 		  //playing recording
 		  select_state = 1;
 		  timer1 = HAL_GetTick() ;
-		recording_t recorded_array[MAX_RECORDING_SIZE];
-		  int len = read_from_file_recording(file_list[current_item],&myFILE,recorded_array);
+//		recording_t recorded_array[MAX_RECORDING_SIZE]={0};
+		  len = read_from_file_recording(file_list[current_item],&myFILE,recorded_array);
 		  char buf20[32];
 		  sprintf(buf20,"PLaying: %s",file_list[current_item]);
 		  LCD_DrawString(10,140,buf20);
@@ -727,7 +783,6 @@ int main(void)
 		  else {
 			  counter_for_playing_recording = 0;
 			  record_playing = 1;
-
 		  }
 		  play_record_timer = HAL_GetTick();
 
@@ -761,11 +816,13 @@ int main(void)
 		    		  Set_I2S_Frequency(current_note.freq);
 
 		              char buf12[32];
-		              sprintf(buf12, "New Playing freq:%04d", (int)current_note.freq);
+		              sprintf(buf12, "Now Playing freq:%04d", (int)current_note.freq);
 		              LCD_DrawString(10, 250, buf12);
 		              sprintf(buf12, "Played note:%04d", (int)counter_for_playing_recording);
-		              LCD_DrawString(10, 270, buf12);
+		              LCD_DrawString(10, 220, buf12);
 		              counter_for_playing_recording++;
+			    	  append_note(sheet, &sheet_count,freq_to_label(current_note.freq) );
+
 		          }
 		      }
 		  }
@@ -786,9 +843,20 @@ int main(void)
 	      active4, freq4
 	  );
 
+
 	  if (avg_freq > 0) {
 	      Set_I2S_Frequency(avg_freq + adc_value);
 	      Tone(avg_freq + adc_value, 10);
+	      char buffer2[30];
+	      snprintf(buffer2,sizeof(buffer2),"Hz:%04d",avg_freq+adc_value);
+	      drawString(80, 10, buffer2);
+	      char buffer3[30];
+	      snprintf(buffer3,sizeof(buffer3),"%s",freq_to_label(avg_freq+adc_value));
+	      drawString(130, 10, buffer3);
+	      if (HAL_GetTick() - append_timer>150) {
+	    	  append_timer = HAL_GetTick();
+	    	  append_note(sheet, &sheet_count,freq_to_label(avg_freq+adc_value) );
+	      }
 	  }
 	  else if (!record_playing) {
 	      Set_I2S_Frequency(0);
@@ -801,31 +869,44 @@ int main(void)
 		  cont=1;
 
 		  if (!bn2_first && !bn2_second && !bn2_third) {
-			  freq = OctaveFour[2];
+//			  freq = OctaveFour[2];
+			  freq = read_and_write("C5");
+
 //			  Set_I2S_Frequency("C4");
 		  }
 		  else if (!bn2_first && !bn2_second && bn2_third) {
-			  freq = OctaveFour[3];
+//			  freq = OctaveFour[3];
+			  freq = read_and_write("D5");
+
 //			  Set_I2S_Frequency(read_and_write("D4")+adc_value);
 		  }
 		  else if (!bn2_first && bn2_second && !bn2_third) {
-			  freq = OctaveFour[4];
+			  freq = read_and_write("E5");
 //			  Set_I2S_Frequency(read_and_write("E4")+adc_value);
 		  }
 		  else if (!bn2_first && bn2_second && bn2_third) {
-			  freq = OctaveFour[5];
+//			  freq = OctaveFour[5];
+			  freq = read_and_write("F5");
+
 //			  Tone(OctaveFour[5]+adc_value, 10);
 		  } else if (bn2_first && !bn2_second && !bn2_third) {
-			  freq = OctaveFour[6];
+//			  freq = OctaveFour[6];
+			  freq = read_and_write("G5");
 		  }
 		  else if (bn2_first && !bn2_second && bn2_third) {
-			  freq = OctaveFour[7];
+//			  freq = OctaveFour[7];
+			  freq = read_and_write("A5");
+
 		  }
 		  else if (bn2_first && bn2_second && !bn2_third) {
-			  freq = OctaveFour[8];
+//			  freq = OctaveFour[8];
+			  freq = read_and_write("B5");
+
 		  }
 		  else {
-			  freq =OctaveFour[1];
+			  freq = read_and_write("B4");
+
+//			  freq =OctaveFour[1];
 		  }
 
 		  Tone(freq+adc_value, 10);
@@ -846,6 +927,7 @@ int main(void)
 		  char buf8[32];
 		  sprintf(buf8,"freq:%d",freq+adc_value);
 		  LCD_DrawString(10,280,buf8);
+
 //		  char buf10[32];
 //		  sprintf(buf10,"count:%04d",datacount);
 //		  LCD_DrawString(10,180,buf10);
@@ -870,41 +952,41 @@ int main(void)
 		  play_timer = HAL_GetTick() ;
 
 		  if (!first && !second && !third) {
-			  freq2 = read_and_write("C5");
+			  freq2 = read_and_write("C6");
 		  }
 		  else if (!first && !second&&third) {
-			  freq2 = read_and_write("D5");
+			  freq2 = read_and_write("D6");
 //			  Tone(OctaveFour[3]+adc_value, 10);
 //			  LCD_DrawString(10,100,"D4 Pressed");
 //			  Set_I2S_Frequency(read_and_write("D4")+adc_value);
 		  }
 		  else if (!first && second && !third) {
-			  freq2 = read_and_write("E5");
+			  freq2 = read_and_write("E6");
 //			  Tone(OctaveFour[4]+adc_value, 10);
 //			  LCD_DrawString(10,100,"E4 Pressed");
 //			  Set_I2S_Frequency(read_and_write("E4")+adc_value);
 		  }
 		  else if (!first && second && third) {
-			  freq2 = read_and_write("F5");
+			  freq2 = read_and_write("F6");
 //			  Tone(OctaveFour[5]+adc_value, 10);
 //			  LCD_DrawString(10,100,"F4 Pressed");
 		  } else if (first && !second && !third) {
-			  freq2 = read_and_write("G5");
+			  freq2 = read_and_write("G6");
 //			  LCD_DrawString(10,100,"G4 Pressed");
 
 		  }
 		  else if (first && !second && third) {
-			  freq2 = read_and_write("A5");
+			  freq2 = read_and_write("A6");
 //			  Tone(OctaveFour[7]+adc_value, 10);
 //			  LCD_DrawString(10,100,"A4 Pressed");
 		  }
 		  else if (first && second && !third) {
-			  freq2 = read_and_write("B5");
+			  freq2 = read_and_write("B6");
 //			  Tone(OctaveFour[8]+adc_value, 10);
 //			  LCD_DrawString(10,100,"B4 Pressed");
 		  }
 		  else {
-			  freq2 =read_and_write("A4");
+			  freq2 =read_and_write("B5");
 //			  LCD_DrawString(10,100,"ONly Master Pressed");
 		  }
 
@@ -914,7 +996,7 @@ int main(void)
 		  if (recording && prev_freq != (freq2+adc_value) && HAL_GetTick()-timer5>100) {
 			  timer5=HAL_GetTick();
 //			  sprintf(buf)
-			  LCD_DrawString(10,80," Pressed");
+//			  LCD_DrawString(10,80," Pressed");
 			  recording_append(freq2+adc_value,HAL_GetTick()-record_timer);
 		  }
 //		  sprintf(buf7,"Prev_freq:%d",prev_freq);
@@ -950,13 +1032,13 @@ int main(void)
 
 //
 	  freq3 = HAL_ADC_GetValue(&hadc3);
-	  freq3 = map(freq3,0,4096,131,240);
+	  freq3 = map(freq3,0,4096,131,247);
 
 	  sprintf(buf20,"ADC  Value: %04d", freq3);     // Format the string (use %f if value is a float)
-	  LCD_DrawString(10,260,buf20);
+//	  LCD_DrawString(10,260,buf20);
 
 	  freq4 = HAL_ADC_GetValue(&hadc2);
-	  freq4 = map(freq4,0,4096,240,349);
+	  freq4 = map(freq4,0,4096,262,494);
 //	  sprintf(buf21,"ADC2 Value: %04d", freq4);     // Format the string (use %f if value is a float)
 //	  LCD_DrawString(10,280,buf21);
 //	  Set_I2S_Frequency(freq3);
@@ -1018,7 +1100,7 @@ int main(void)
 //		  Tone(freq4+adc_value,10);
 //	  }
 
-
+	  __WFI();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -1306,7 +1388,7 @@ static void MX_SDIO_SD_Init(void)
   hsd.Init.ClockPowerSave = SDIO_CLOCK_POWER_SAVE_DISABLE;
   hsd.Init.BusWide = SDIO_BUS_WIDE_1B;
   hsd.Init.HardwareFlowControl = SDIO_HARDWARE_FLOW_CONTROL_DISABLE;
-  hsd.Init.ClockDiv = 6;
+  hsd.Init.ClockDiv = 32;
   /* USER CODE BEGIN SDIO_Init 2 */
 
   /* USER CODE END SDIO_Init 2 */
@@ -1427,47 +1509,61 @@ static void MX_TIM1_Init(void)
 }
 
 /**
-  * @brief TIM2 Initialization Function
+  * @brief TIM3 Initialization Function
   * @param None
   * @retval None
   */
-static void MX_TIM2_Init(void)
+static void MX_TIM3_Init(void)
 {
 
-  /* USER CODE BEGIN TIM2_Init 0 */
+  /* USER CODE BEGIN TIM3_Init 0 */
 
-  /* USER CODE END TIM2_Init 0 */
+  /* USER CODE END TIM3_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
 
-  /* USER CODE BEGIN TIM2_Init 1 */
+  /* USER CODE BEGIN TIM3_Init 1 */
 
-  /* USER CODE END TIM2_Init 1 */
-  htim2.Instance = TIM2;
-  htim2.Init.Prescaler = 0;
-  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 65535;
-  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 16;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 65535;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
   {
     Error_Handler();
   }
   sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_Init(&htim3) != HAL_OK)
   {
     Error_Handler();
   }
   sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
   sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN TIM2_Init 2 */
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM3_Init 2 */
 
-  /* USER CODE END TIM2_Init 2 */
+  /* USER CODE END TIM3_Init 2 */
+  HAL_TIM_MspPostInit(&htim3);
 
 }
 
@@ -1518,7 +1614,7 @@ static void MX_DMA_Init(void)
   HAL_NVIC_SetPriority(DMA1_Channel3_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel3_IRQn);
   /* DMA1_Channel5_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel5_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(DMA1_Channel5_IRQn, 2, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel5_IRQn);
 
 }

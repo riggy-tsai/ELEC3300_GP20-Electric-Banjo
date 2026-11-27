@@ -35,19 +35,40 @@ void recording_append(int freq,int timestamp ) {
 }
 
 
-void write_to_file_recording(char* name,FIL* myFILE) {
-	UINT numberofbytes;
-	if (f_open(myFILE, name, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
-		for (int i = 0; i < datacount; i++) {
-			char buf[32];
-			int len = snprintf(buf,sizeof(buf),"%d,%d\n",recording[i].timestamp,recording[i].freq);
-			f_write(myFILE, buf, len, &numberofbytes);
-		}
-	}
-	else {
-		return;
-	}
-	f_close(myFILE);
+int write_to_file_recording(const char *name, FIL *myFILE) {
+    if (!name || !myFILE) return 1;
+
+    UINT numberofbytes = 0;
+
+//    FRESULT res = f_open(myFILE, name, FA_WRITE | FA_CREATE_ALWAYS);
+    if (f_open(myFILE, name, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
+        return 12;
+    }
+
+    char buf[32];
+    int err = 0;
+
+    for (int i = 0; i < datacount; i++) {
+        int len = snprintf(buf, sizeof(buf), "%d,%d\n",
+                           recording[i].timestamp, recording[i].freq);
+
+        if (len < 0 || len >= (int)sizeof(buf)) {
+            err = 2;
+            break;
+        }
+
+        if (f_write(myFILE, buf, (UINT)len, &numberofbytes) != FR_OK ||
+            numberofbytes != (UINT)len) {
+            err = 3;
+            break;
+        }
+    }
+    FRESULT res = f_close(myFILE);
+    if (res != FR_OK) {
+        err = res;
+    }
+
+    return err;
 }
 
 int read_file_number(DIR *dir, FILINFO *filinfo, char name_list[][16], int max_files)
@@ -68,7 +89,8 @@ int read_file_number(DIR *dir, FILINFO *filinfo, char name_list[][16], int max_f
             {
                 break;
             }
-
+            if (filinfo->fname[0] == 0) break;
+            if (filinfo->fattrib & (AM_DIR | AM_HID | AM_SYS)) continue; // Skip folders & Windows system files
             /* 2. Skip directories and hidden/system files */
             if ((filinfo->fattrib & AM_DIR) || (filinfo->fattrib & AM_HID) || (filinfo->fattrib & AM_SYS))
             {
